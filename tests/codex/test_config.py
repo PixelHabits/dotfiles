@@ -72,8 +72,14 @@ class CodexConfigTest(unittest.TestCase):
                 if "command" not in server:
                     continue
                 self.assertNotIn("env", server)
-                self.assertIn("XDG_CACHE_HOME", server["env_vars"])
-                self.assertIn("BUN_INSTALL", server["env_vars"])
+                if server["command"] in ("bunx", "npx"):
+                    self.assertIn("XDG_CACHE_HOME", server["env_vars"])
+                    self.assertIn("BUN_INSTALL", server["env_vars"])
+
+    def test_agent_telemetry_server_runs_the_installed_command_without_prompts(self):
+        server = self.shared()["mcp_servers"]["agent-telemetry"]
+        self.assertEqual(server, {"command": str(self.home / ".local/bin/agent-telemetry-mcp"),
+                                  "default_tools_approval_mode": "approve"})
 
     def test_missing_destination_is_created_private(self):
         self.chezmoi("apply", "--exclude", "scripts", str(self.target))

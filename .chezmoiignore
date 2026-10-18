@@ -129,6 +129,7 @@ workstation-bootstrap.md
 {{- end }}
 
 # Credentials stay local on every machine.
+.config/agent-telemetry/
 .config/cliproxy/client-key
 .config/cliproxy/management-key
 .local/share/cliproxy/

@@ -38,6 +38,15 @@ memories = true
 url = "https://bun.com/docs/mcp"
 default_tools_approval_mode = "approve"
 
+{{- if and (eq .chezmoi.os "linux") (lookPath "systemctl") (stat "/run/systemd/system") }}
+
+# Read-only SQL over the agent telemetry database. The fleet repository
+# installs the command, which reads only HOME, which Codex passes.
+[mcp_servers.agent-telemetry]
+command = {{ printf "%s/.local/bin/agent-telemetry-mcp" $home | quote }}
+default_tools_approval_mode = "approve"
+{{- end }}
+
 # Codex starts stdio servers with a fixed environment whitelist.
 # env_vars forwards these names from the Codex process so bunx and npm
 # honor the XDG redirects instead of writing under $HOME.

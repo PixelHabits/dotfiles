@@ -130,7 +130,7 @@ ansible-playbook site.yml --tags cli --ask-become-pass
 
 - Shared keys: `.chezmoitemplates/codex/shared.toml.tmpl`. `modify_private_config.toml` merges them over the destination. Codex runtime writes (trust, notices, plugin state) stay local, never in Git.
 - Shared MCP servers replace the destination table whole. Local-only servers survive.
-- Stdio MCP servers get a fixed env whitelist from Codex. Forward XDG names with `env_vars`; never inline absolute paths.
+- Stdio MCP servers get a fixed env whitelist from Codex. Forward XDG names with `env_vars` for package-runner servers (`bunx`, `npx`); a server that reads only HOME (`agent-telemetry`) lists none. Never inline absolute paths in env.
 - No trusted parent roots. No credentials, sessions, databases, or profile files in Git. No `chezmoi add/re-add` of Codex config.
 - Codex home env: `.chezmoitemplates/codex/home-env.toml.tmpl` renders `environment.d/22-codex.conf` and `zshenv.d/20-codex.zsh`. Dev-gate config and redirects together.
 - Tests: `uv run tests/codex/test_config.py`. Python >=3.14 via PEP 723; temporary HOME only; no credentials or external MCP servers.
@@ -157,3 +157,9 @@ ansible-playbook site.yml --tags cli --ask-become-pass
 - Proxy watches the config inode. Rename-style writes, including apply, take effect after `systemctl --user restart cliproxy.service`.
 - Restart drops session affinity and the usage queue. Ask before any restart.
 - Tests: `uv run tests/cliproxy/test_config.py`. Human guide: `cliproxy.md`.
+
+## Agent telemetry
+
+- The `agent-telemetry` repo holds the programs and the skill. The `fleet` repo's `ansible/agent-telemetry.yml` installs them on each machine: units, binaries, `~/.config/agent-telemetry/`, `~/.agents/skills/agent-telemetry/`, `environment.d/60-agent-telemetry.conf`. Never add these to chezmoi: two tools would write one file.
+- Chezmoi holds the agents' side: OTLP export to `127.0.0.1:4318` in each agent's own config, `environment.d/30-t3code.conf`, opt-outs in `environment.d/25-telemetry-opt-outs.conf`, and the MCP server's registration.
+- MCP registration: Codex in `.chezmoitemplates/codex/shared.toml.tmpl`, Claude Code in `run_onchange_after_claude-mcp.sh.tmpl`, because `~/.claude.json` is Claude's own state.

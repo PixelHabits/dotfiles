@@ -24,6 +24,8 @@ It does not forward XDG variables. Without them, `bunx` writes under `~/.bun`.
 Each stdio server lists the variable names it needs in `env_vars`.
 When it starts the server, Codex copies those values from its own environment.
 The shell and `environment.d` set the values, so no path is written into the config.
+The `agent-telemetry` server reads only HOME, so it lists none.
+Its entry exists only on Linux with systemd, where the `fleet` repository installs the command.
 
 ## Sandbox and approvals
 

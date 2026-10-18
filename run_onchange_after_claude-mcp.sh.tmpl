@@ -1,0 +1,11 @@
+{{- /* Without claude the script renders empty and chezmoi skips it. Ansible installs claude later in the same apply, and
+     the next apply registers the server. */ -}}
+{{- if and .dev (eq .chezmoi.os "linux") (lookPath "systemctl") (stat "/run/systemd/system") (lookPath "claude") -}}
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Registers the read-only agent telemetry MCP server with Claude Code at user scope. The fleet repository installs the
+# command.
+claude mcp get agent-telemetry >/dev/null 2>&1 ||
+  claude mcp add --scope user agent-telemetry -- "$HOME/.local/bin/agent-telemetry-mcp"
+{{- end }}
