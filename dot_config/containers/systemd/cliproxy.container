@@ -1,0 +1,26 @@
+# CLIProxyAPI on 127.0.0.1:8317. Guide: cliproxy.md in the chezmoi source.
+[Unit]
+Description=CLIProxyAPI
+
+[Container]
+ContainerName=cliproxy
+# v8.0.23
+Image=docker.io/eceasy/cli-proxy-api@sha256:aca616713e7edf5544cfe5800a770c3380bd331d988670dfbe848dff1eb60297
+Network=host
+Environment=TZ=UTC
+# The proxy stores its control panel next to the config file by default.
+Environment=MANAGEMENT_STATIC_PATH=/CLIProxyAPI/static
+# A file mount keeps the old inode after a rename-style write. Mount the directory.
+Volume=%h/.config/cliproxy:/config
+Volume=%h/.local/share/cliproxy/auths:/root/.cli-proxy-api
+Exec=./CLIProxyAPI -config /config/config.yaml
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+
+# Localhost only and images are pinned locally, so skip the wait for network-online.
+[Quadlet]
+DefaultDependencies=false

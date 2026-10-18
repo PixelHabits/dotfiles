@@ -1,0 +1,6 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- /* Managed keys overwrite local ones. The proxy hashes management.secret-key
+       in this file, so secrets stay local. */ -}}
+{{- $config := .chezmoi.stdin | fromYaml -}}
+{{- $managed := includeTemplate "cliproxy/managed.yaml" . | fromYaml -}}
+{{ mergeOverwrite $config $managed | toYaml }}

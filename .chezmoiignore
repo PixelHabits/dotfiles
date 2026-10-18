@@ -10,6 +10,7 @@ hyprland.md
 apps.md
 tests/
 codex.md
+cliproxy.md
 zsh-dotfile-architecture.md
 workstation-bootstrap.md
 .config/nvim/nvim-pack-lock.json
@@ -33,6 +34,8 @@ workstation-bootstrap.md
 # ── Linux systemd only ──────────────────────────────────────
 {{- if or (ne .chezmoi.os "linux") (not (lookPath "systemctl")) (not (stat "/run/systemd/system")) }}
 .config/environment.d/
+.config/containers/systemd/
+.config/cliproxy/
 {{- end }}
 
 # ════════════════════════════════════════════════════════════
@@ -117,3 +120,14 @@ workstation-bootstrap.md
 .config/environment.d/22-codex.conf
 .config/zsh/zshenv.d/20-codex.zsh
 {{- end }}
+
+# CLIProxyAPI: development machines only.
+{{- if not .dev }}
+.config/cliproxy/
+.config/containers/systemd/cliproxy.container
+{{- end }}
+
+# Credentials stay local on every machine.
+.config/cliproxy/client-key
+.config/cliproxy/management-key
+.local/share/cliproxy/

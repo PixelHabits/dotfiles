@@ -148,3 +148,12 @@ ansible-playbook site.yml --tags cli --ask-become-pass
 - Hypridle and Hyprlock keep their own formats.
 - `.chezmoiremove`: exact retired files only; gate by desktop.
 - Tests: `uv run tests/hyprland.py`. No config-completeness tests. No live apply or reload during agent validation.
+
+## CLIProxyAPI
+
+- Quadlet: `dot_config/containers/systemd/cliproxy.container`. Image pinned by digest. Gate: `dev` + systemd in `.chezmoiignore`.
+- Managed keys: `.chezmoitemplates/cliproxy/managed.yaml`. `modify_private_config.yaml` merges them over the destination.
+- Secrets in `config.yaml`, `client-key`, `management-key`, `~/.local/share/cliproxy/`: local only. Never print, never in Git.
+- Proxy watches the config inode. Rename-style writes, including apply, take effect after `systemctl --user restart cliproxy.service`.
+- Restart drops session affinity and the usage queue. Ask before any restart.
+- Tests: `uv run tests/cliproxy/test_config.py`. Human guide: `cliproxy.md`.

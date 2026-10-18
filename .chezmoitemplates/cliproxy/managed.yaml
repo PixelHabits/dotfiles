@@ -1,0 +1,27 @@
+# Shared CLIProxyAPI settings. Secrets and every other key stay in the destination file.
+server:
+  host: 127.0.0.1
+  port: 8317
+management:
+  allow-remote: false
+routing:
+  strategy: round-robin
+  session-affinity: true
+  session-affinity-ttl: 1h
+  session-affinity-subagents: false
+  retry:
+    request-retry: 3
+    max-retry-credentials: 0
+    max-retry-interval: 30
+  cooldown:
+    save-cooldown-status: true
+requests:
+  passthrough-headers: false
+observability:
+  logs:
+    debug: false
+    logging-to-file: false
+    request-log: false
+  usage:
+    usage-statistics-enabled: true
+    redis-usage-queue-retention-seconds: 3600
