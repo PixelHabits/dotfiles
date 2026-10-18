@@ -73,6 +73,7 @@ workstation-bootstrap.md
 
 {{- if not .dev }}
 .config/zsh/zshrc.d/22-fnm.zsh
+.config/environment.d/30-t3code.conf
 {{- end }}
 
 # ════════════════════════════════════════════════════════════
