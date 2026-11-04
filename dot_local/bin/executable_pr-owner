@@ -1,0 +1,270 @@
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
+// Prints who owns a branch's open PR right now, one line per owner, or nothing.
+// An owner is a T3 thread outside the caller's delegation tree that links the PR, is not settled or deleted and was
+// active in the last day; a thread with a pending question that names the PR or its branch; or a live process, outside
+// the caller's own process tree and delegation tree, whose working directory is in the branch's worktree; a terminal's
+// shell counts only while a command it started runs there. Processes in a repository's main checkout do not count:
+// T3 starts every thread that has no worktree there. The caller's thread is the one in T3CODE_THREAD_ID or the one
+// running the --session.
+// T3 state comes from the telemetry database, which the miner refreshes every 5 minutes.
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+const CLICKHOUSE = "http://127.0.0.1:8123/?database=otel";
+const READER = "reader";
+const PR_CACHE_MS = 5 * 60_000;
+const PROCESSES_SHOWN = 6;
+const HOME = process.env.HOME!;
+const USAGE = `Usage: pr-owner [<checkout path> | <branch>] [--session <Claude session id>]
+Prints who owns the branch's open PR right now, one line per owner, or nothing. Exits 1 when the check fails.`;
+
+type PullRequest = { number: number; url: string };
+type Worktree = { path: string; branch: string | null };
+type Process = { pid: number; name: string; thread: string | null };
+type ThreadRow = { thread_id: string; title: string; idle_seconds: number; mine: number; linked: number; asked: number };
+
+const run = (command: string[], cwd: string) => {
+  const result = Bun.spawnSync(command, { cwd, stderr: "pipe" });
+  if (result.exitCode !== 0) throw new Error(`${command.slice(0, 3).join(" ")}: ${result.stderr.toString().trim()}`);
+  return result.stdout.toString().trim();
+};
+const git = (dir: string, ...args: string[]) => run(["git", "-C", dir, ...args], dir);
+
+const worktrees = (dir: string): Worktree[] =>
+  git(dir, "worktree", "list", "--porcelain")
+    .split("\n\n")
+    .map((block) => ({
+      path: block.match(/^worktree (.+)$/m)![1]!,
+      branch: block.match(/^branch refs\/heads\/(.+)$/m)?.[1] ?? null,
+    }));
+
+// A rebase detaches HEAD; the branch it rewrites is in the rebase state.
+const checkedOutBranch = (worktree: string) => {
+  const symbolic = Bun.spawnSync(["git", "-C", worktree, "symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (symbolic.exitCode === 0) return symbolic.stdout.toString().trim();
+  for (const state of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
+    const path = git(worktree, "rev-parse", "--path-format=absolute", "--git-path", state);
+    if (statSync(path, { throwIfNoEntry: false })) return readFileSync(path, "utf8").trim().replace(/^refs\/heads\//, "");
+  }
+  return null;
+};
+
+// A branch name never starts with "/" or ".", so those are paths; anything else is a branch of the cwd's repository.
+const target = (arg: string) => {
+  if (/^[/.]/.test(arg)) {
+    if (!statSync(arg, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${arg} is not a directory`);
+    const worktree = git(resolve(arg), "rev-parse", "--show-toplevel");
+    return { dir: worktree, worktree, branch: checkedOutBranch(worktree) };
+  }
+  const dir = process.cwd();
+  return { dir, worktree: worktrees(dir).find((w) => w.branch === arg)?.path ?? null, branch: arg };
+};
+
+// A remote in a local folder has no pull requests; git calls the rest "host:path" or "scheme://host/path".
+const hosted = (url: string) => /^[^/]+:/.test(url) && !url.startsWith("file:");
+
+const pullRequests = (dir: string, branch: string): PullRequest[] => {
+  if (!git(dir, "remote", "-v").split("\n").some((line) => hosted(line.split("\t")[1] ?? ""))) return [];
+  const key = createHash("sha256").update(`${git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")}\0${branch}`).digest("hex");
+  const cache = join(process.env.XDG_CACHE_HOME || join(HOME, ".cache"), "pr-owner", `${key}.json`);
+  const cached = statSync(cache, { throwIfNoEntry: false });
+  if (cached && Temporal.Now.instant().epochMilliseconds - cached.mtimeMs < PR_CACHE_MS) return JSON.parse(readFileSync(cache, "utf8"));
+  const found: unknown = JSON.parse(run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number,url"], dir));
+  if (!Array.isArray(found) || !found.every((p) => typeof p?.number === "number" && typeof p?.url === "string"))
+    throw new Error(`gh pr list: unexpected output for ${branch}`);
+  const prs = found.map(({ number, url }) => ({ number, url }));
+  mkdirSync(join(cache, ".."), { recursive: true });
+  writeFileSync(cache, JSON.stringify(prs));
+  return prs;
+};
+
+const mainCheckout = (worktree: string) => {
+  const [gitDir, commonDir] = git(worktree, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").split("\n");
+  return gitDir === commonDir;
+};
+
+const readProc = (pid: string, file: string) => {
+  try {
+    return readFileSync(`/proc/${pid}/${file}`, "utf8");
+  } catch {
+    return null;
+  }
+};
+
+// shells(5): the programs a terminal runs as its shell.
+const SHELLS = new Set(
+  readFileSync("/etc/shells", "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith("/"))
+    .map((path) => basename(path)),
+);
+
+// Live processes whose working directory is in `worktree` (and not in a worktree nested inside it), minus the
+// caller's ancestors and the tree of the Claude Code process that runs the caller.
+const squatters = (worktree: string, all: Worktree[]): Process[] => {
+  const parent = new Map<number, number>();
+  const inside: number[] = [];
+  const nested = all.map((w) => w.path).filter((path) => path !== worktree && path.startsWith(`${worktree}/`));
+  for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+    const stat = readProc(pid, "stat");
+    if (!stat) continue;
+    parent.set(Number(pid), Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]));
+    let cwd: string;
+    try {
+      cwd = readlinkSync(`/proc/${pid}/cwd`);
+    } catch {
+      continue;
+    }
+    const within = (root: string) => cwd === root || cwd.startsWith(`${root}/`);
+    if (within(worktree) && !nested.some(within)) inside.push(Number(pid));
+  }
+  const ancestors = new Set<number>();
+  for (let pid = process.pid; pid > 1; pid = parent.get(pid) ?? 0) ancestors.add(pid);
+  const claude = Number(process.env.CLAUDE_PID ?? 0);
+  const ownTree = (pid: number): boolean => pid === claude || (pid > 1 && ownTree(parent.get(pid) ?? 0));
+  // Chrome's helper processes clear their environment, so such a process takes its parent's thread.
+  const threadOf = (pid: number): string | null => {
+    const environ = readProc(String(pid), "environ");
+    if (environ === "" && pid > 1) return threadOf(parent.get(pid) ?? 0);
+    return environ?.split("\0").find((e) => e.startsWith("T3CODE_THREAD_ID="))?.slice(17) ?? null;
+  };
+  return inside
+    .filter((pid) => !ancestors.has(pid) && !(claude && ownTree(pid)))
+    .flatMap((pid) => {
+      const name = readProc(String(pid), "comm")?.trim();
+      const environ = readProc(String(pid), "environ");
+      const args = readProc(String(pid), "cmdline")?.split("\0").slice(1, -1);
+      if (name === undefined || environ === null || args === undefined) return [];
+      // A shell given only options, no script or -c command, waits at a terminal; it works through the commands it starts.
+      if (SHELLS.has(name) && args.every((arg) => arg.startsWith("-")) && !inside.some((other) => parent.get(other) === pid))
+        return [];
+      return [{ pid, name, thread: threadOf(pid) }];
+    });
+};
+
+const readerPassword = () =>
+  process.env.CLICKHOUSE_READER_PASSWORD ??
+  readFileSync(join(HOME, ".config/agent-telemetry/clickhouse-reader.env"), "utf8")
+    .match(/^CLICKHOUSE_READER_PASSWORD=(.*)$/m)?.[1]
+    ?.replace(/^(["'])(.*)\1$/, "$2") ??
+  (() => {
+    throw new Error("no CLICKHOUSE_READER_PASSWORD in ~/.config/agent-telemetry/clickhouse-reader.env");
+  })();
+
+// A thread is settled when T3 says so: its override, else its settledAt.
+const THREADS_SQL = `
+WITH RECURSIVE
+  pending AS (
+    -- Codex's asynchronous questions prefix their tool call id with "async:".
+    SELECT thread_id, replaceRegexpOne(JSONExtractString(payload_json, 'nativeRequestRef', 'nativeId'), '^async:', '') AS call_id
+    FROM t3_runtime_requests FINAL WHERE status = 'pending'
+  ),
+  questions AS (
+    SELECT p.thread_id FROM pending AS p INNER JOIN tool_calls AS c ON c.call_id = p.call_id
+    WHERE c.session_id IN (SELECT native_session_id FROM t3_session_map WHERE thread_id IN (SELECT thread_id FROM pending))
+      AND notEmpty({pattern:String}) AND match(c.input, {pattern:String})
+  ),
+  -- Delegated tasks act for the thread that delegated them; a fork is a conversation of its own.
+  delegations AS (SELECT thread_id, parent_thread_id FROM t3_thread_lineage WHERE relationship = 'subagent'),
+  callers AS (
+    SELECT thread_id FROM t3_session_map WHERE native_session_id = {session:String} AND notEmpty({session:String})
+    UNION ALL SELECT {thread:String} AS thread_id WHERE notEmpty({thread:String})
+  ),
+  -- A recursive CTE's first SELECT is its only starting set.
+  ancestors AS (
+    SELECT thread_id FROM callers
+    UNION ALL SELECT d.parent_thread_id FROM delegations AS d INNER JOIN ancestors AS a ON d.thread_id = a.thread_id
+  ),
+  tree AS (
+    SELECT thread_id FROM ancestors
+    UNION ALL SELECT d.thread_id FROM delegations AS d INNER JOIN tree AS t ON d.parent_thread_id = t.thread_id
+  )
+SELECT
+  thread_id,
+  title,
+  toUInt32(dateDiff('second', updated_at, now64(3))) AS idle_seconds,
+  thread_id IN (SELECT thread_id FROM tree) AS mine,
+  arrayExists(p -> has(JSONExtract({urls:String}, 'Array(String)'), JSONExtractString(p, 'url')),
+      JSONExtractArrayRaw(payload_json, 'pullRequests'))
+    AND (JSONExtractString(payload_json, 'settledOverride') = 'active'
+      OR (JSONExtractString(payload_json, 'settledOverride') = '' AND JSONExtractString(payload_json, 'settledAt') = ''))
+    AND deleted_at IS NULL
+    AND updated_at > now64(3) - INTERVAL 1 DAY AS linked,
+  thread_id IN (SELECT thread_id FROM questions) AS asked
+FROM t3_threads FINAL
+WHERE linked OR asked OR has(JSONExtract({threads:String}, 'Array(String)'), thread_id)
+FORMAT JSONEachRow`;
+
+const threadRows = async (params: Record<string, string>): Promise<ThreadRow[]> => {
+  const url = new URL(CLICKHOUSE);
+  // ClickHouse reads parameter values in its escaped text format, so a backslash would start an escape sequence.
+  const escaped = (value: string) => value.replace(/[\\\t\n\r']/g, (c) => ({ "\t": "\\t", "\n": "\\n", "\r": "\\r" })[c] ?? `\\${c}`);
+  for (const [name, value] of Object.entries(params)) url.searchParams.set(`param_${name}`, escaped(value));
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "X-ClickHouse-User": READER, "X-ClickHouse-Key": readerPassword() },
+    body: THREADS_SQL,
+  });
+  const body = await response.text();
+  if (!response.ok) throw new Error(`ClickHouse ${response.status}: ${body.split("\n")[0]}`);
+  return body === "" ? [] : body.trim().split("\n").map((line) => JSON.parse(line));
+};
+
+const ago = (seconds: number) =>
+  seconds < 3600 ? `${Math.max(1, Math.round(seconds / 60))}m` : seconds < 172800 ? `${Math.round(seconds / 3600)}h` : `${Math.round(seconds / 86400)}d`;
+
+const caller = process.env.T3CODE_THREAD_ID ?? "";
+
+try {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { session: { type: "string", default: "" }, help: { type: "boolean", short: "h" } },
+  });
+  if (values.help) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+  const { dir, worktree, branch } = target(positionals[0] ?? process.cwd());
+  const prs = branch ? pullRequests(dir, branch) : [];
+  const processes = worktree && !mainCheckout(worktree) ? squatters(worktree, worktrees(dir)) : [];
+  const numbers = prs.map((pr) => pr.number).join("|");
+  const branchWord = `(^|[^\\w./-])${branch?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w./-]|$)`;
+  const rows = await threadRows({
+    session: values.session,
+    thread: caller,
+    urls: JSON.stringify(prs.map((pr) => pr.url)),
+    pattern: numbers ? `(?i)(#|\\bPR\\s*#?|/pull/)(${numbers})\\b|${branchWord}` : "",
+    threads: JSON.stringify([...new Set(processes.flatMap((p) => p.thread ?? []))]),
+  });
+  const mine = new Set([caller, ...rows.filter((row) => row.mine).map((row) => row.thread_id)]);
+  const prNames = prs.map((pr) => `#${pr.number}`).join(", ");
+  const processText = (thread: string | null) => {
+    const own = processes.filter((p) => p.thread === thread);
+    const shown = own.slice(0, PROCESSES_SHOWN).map((p) => `${p.pid} ${p.name}`);
+    if (own.length > PROCESSES_SHOWN) shown.push(`${own.length - PROCESSES_SHOWN} more`);
+    return own.length ? [`process${own.length > 1 ? "es" : ""} ${shown.join(", ")}`] : [];
+  };
+  const lines = rows
+    .filter((row) => !row.mine)
+    .sort((a, b) => a.idle_seconds - b.idle_seconds)
+    .map((row) => {
+      const signals = [
+        ...(row.linked ? [`links ${prNames}`] : []),
+        ...(row.asked ? [`pending question names ${prNames} or ${branch}`] : []),
+        ...processText(row.thread_id),
+      ];
+      return `${row.title} t3-thread://v1/${row.thread_id}: ${signals.join("; ")}; active ${ago(row.idle_seconds)} ago`;
+    });
+  const known = new Set(rows.map((row) => row.thread_id));
+  for (const thread of new Set(processes.map((p) => p.thread))) {
+    if (thread === null || mine.has(thread) || known.has(thread)) continue;
+    lines.push(`(thread not in telemetry yet) t3-thread://v1/${thread}: ${processText(thread)[0]}; live now`);
+  }
+  if (processes.some((p) => p.thread === null)) lines.push(`No T3 thread: ${processText(null)[0]}; live now`);
+  if (lines.length) console.log(lines.join("\n"));
+} catch (error) {
+  console.error(`pr-owner: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
