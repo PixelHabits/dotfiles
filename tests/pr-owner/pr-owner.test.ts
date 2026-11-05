@@ -1,12 +1,16 @@
 // Runs the PreToolUse hook as Claude Code does, against a scratch repository whose only remote is a local folder, so no
-// PR lookup and no real branch is involved. Reads the live telemetry database as the read-only reader user.
+// PR lookup and no real branch is involved. Reads the live telemetry database as the read-only reader user. The
+// socket tests also read the real platform repository and its PRs, without writing to either.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const SOURCE = join(import.meta.dir, "../..");
 const HOOK = join(SOURCE, "dot_claude/hooks/executable_pr-owner.ts");
+const PR_OWNER = join(SOURCE, "dot_local/bin/executable_pr-owner");
+const REAL_HOME = process.env.HOME!;
+const PLATFORM = join(REAL_HOME, "Developer/Greenway/platform");
 const THREAD = "zz-pr-owner-test-thread";
 const LAUNCHER = "zz-pr-owner-test-launcher";
 // A real delegation tree in the telemetry database: a thread and two review tasks it delegated.
@@ -20,9 +24,16 @@ const owned = join(root, "owned");
 const delegated = join(root, "delegated");
 const terminal = join(root, "terminal");
 const inherited = join(root, "inherited");
+const boxed = join(root, "boxed");
+// The hook runs ~/.local/bin/pr-owner, so callers get a scratch HOME whose pr-owner is this source's.
+const home = join(root, "home");
+// Runtime dirs with no pr-owner socket, where the CLI computes for itself, and with this source's server.
+const unserved = join(root, "unserved");
+const served = join(root, "served");
 let squatter: Bun.Subprocess;
 let child: Bun.Subprocess;
 let main: Bun.Subprocess;
+let server: Bun.Subprocess;
 
 beforeAll(() => {
   const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
@@ -32,23 +43,34 @@ beforeAll(() => {
   git("-C", free, "worktree", "add", "-q", "-b", "zz-delegated", delegated);
   git("-C", free, "worktree", "add", "-q", "-b", "zz-terminal", terminal);
   git("-C", free, "worktree", "add", "-q", "-b", "zz-inherited", inherited);
+  git("-C", free, "worktree", "add", "-q", "-b", "zz-boxed", boxed);
   git("-C", free, "remote", "add", "origin", join(root, "origin.git"));
-  mkdirSync(join(root, "bin"));
-  symlinkSync(join(SOURCE, "dot_local/bin/executable_pr-owner"), join(root, "bin/pr-owner"));
+  mkdirSync(join(home, ".local/bin"), { recursive: true });
+  symlinkSync(PR_OWNER, join(home, ".local/bin/pr-owner"));
+  mkdirSync(join(home, ".config/agent-telemetry"), { recursive: true });
+  symlinkSync(join(REAL_HOME, ".config/agent-telemetry/clickhouse-reader.env"), join(home, ".config/agent-telemetry/clickhouse-reader.env"));
+  mkdirSync(unserved);
+  mkdirSync(served);
+  server = Bun.spawn([PR_OWNER, "serve", "--socket", join(served, "pr-owner.sock")], { stderr: "inherit" });
   squatter = Bun.spawn(["sleep", "600"], { cwd: owned, env: { ...process.env, T3CODE_THREAD_ID: THREAD } });
   child = Bun.spawn(["sleep", "600"], { cwd: delegated, env: { ...process.env, T3CODE_THREAD_ID: CHILD } });
   main = Bun.spawn(["sleep", "600"], { cwd: free, env: { ...process.env, T3CODE_THREAD_ID: THREAD } });
 });
 
-afterAll(() => {
+afterAll(async () => {
   squatter.kill();
   child.kill();
   main.kill();
+  server.kill();
+  await server.exited;
   rmSync(root, { recursive: true, force: true });
 });
 
-const callerEnv = (options: { claudePid?: number; thread?: string } = {}) => {
-  const env: Record<string, string | undefined> = { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}` };
+// The caller's PATH, without ~/.local/bin, as in a sandbox that does not mount it.
+const PATH = process.env.PATH!.split(":").filter((dir) => dir !== join(REAL_HOME, ".local/bin")).join(":");
+
+const callerEnv = (options: { claudePid?: number; thread?: string; runtime?: string } = {}) => {
+  const env: Record<string, string | undefined> = { ...process.env, HOME: home, PATH, XDG_RUNTIME_DIR: options.runtime ?? unserved };
   delete env.CLAUDE_PID;
   delete env.T3CODE_THREAD_ID;
   if (options.claudePid) env.CLAUDE_PID = String(options.claudePid);
@@ -65,16 +87,23 @@ const hook = (command: string, options: { cwd?: string; claudePid?: number; thre
   return out === "" ? null : JSON.parse(out).hookSpecificOutput;
 };
 
-const prOwner = (args: string[], cwd: string) => {
-  const run = Bun.spawnSync([join(root, "bin/pr-owner"), ...args], { env: callerEnv(), cwd });
+const prOwner = (args: string[], cwd: string, env: Record<string, string | undefined> = callerEnv()) => {
+  const run = Bun.spawnSync([PR_OWNER, ...args], { env, cwd });
   return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
 };
+
+const sha = (dir: string) => Bun.spawnSync(["git", "-C", dir, "rev-parse", "HEAD"]).stdout.toString().trim();
 
 test("asks before a commit in a worktree where another thread's process runs", () => {
   const output = hook("git commit -m test");
   expect(output.permissionDecision).toBe("ask");
   expect(output.permissionDecisionReason).toContain(`t3-thread://v1/${THREAD}`);
   expect(output.permissionDecisionReason).toContain(`${squatter.pid} sleep`);
+});
+
+test("runs pr-owner by its path, with no pr-owner on PATH", () => {
+  expect(Bun.which("pr-owner", { PATH })).toBeNull();
+  expect(hook("git commit -m test")?.permissionDecisionReason).toContain(`t3-thread://v1/${THREAD}`);
 });
 
 test("finds the worktree of git -C and of a cd before the command", () => {
@@ -198,4 +227,77 @@ test("gives a process with an empty environment the thread of its parent", async
     Bun.spawnSync(["pkill", "-P", String(launcher.pid)]);
     await launcher.exited;
   }
+});
+
+test("with --tip, names a moved tip and the newest move in 30 minutes, leaving out the sweep's", () => {
+  const clone = join(root, "clone");
+  const now = Math.floor(Temporal.Now.instant().epochMilliseconds / 1000);
+  const run = (minutesAgo: number, args: string[], action?: string) => {
+    const env = { ...process.env, GIT_COMMITTER_DATE: `@${now - minutesAgo * 60} +0000`, GIT_REFLOG_ACTION: action };
+    const names = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"];
+    expect(Bun.spawnSync(["git", ...names, ...args], { env }).exitCode).toBe(0);
+  };
+  run(40, ["clone", "-q", free, clone]);
+  run(40, ["-C", clone, "worktree", "add", "-q", "-b", "zz-moved", join(clone, "moved")]);
+  run(40, ["-C", clone, "worktree", "add", "-q", "-b", "zz-swept", join(clone, "swept")]);
+  run(5, ["-C", join(clone, "moved"), "commit", "-q", "--allow-empty", "-m", "work"]);
+  run(2, ["-C", join(clone, "moved"), "commit", "-q", "--allow-empty", "-m", "sweep"], "post-merge-sweep");
+  run(2, ["-C", join(clone, "swept"), "commit", "-q", "--allow-empty", "-m", "sweep"], "post-merge-sweep");
+  expect(prOwner(["zz-moved"], clone).stdout).toBe("");
+  expect(prOwner(["zz-moved", "--tip", sha(join(clone, "moved"))], clone).stdout).toBe("zz-moved moved 5m ago: commit: work\n");
+  expect(prOwner(["zz-swept", "--tip", sha(join(clone, "swept"))], clone).stdout).toBe("");
+  expect(prOwner(["zz-swept", "--tip", "0000000"], clone).stdout).toBe(`zz-swept moved: tip is ${sha(join(clone, "swept"))}, not 0000000\n`);
+});
+
+const serving = async () => {
+  while (!statSync(join(served, "pr-owner.sock"), { throwIfNoEntry: false })) await Bun.sleep(10);
+};
+
+test("answers through the socket as it does on its own, for real platform branches", async () => {
+  await serving();
+  const env = (runtime: string) => ({ ...process.env, XDG_RUNTIME_DIR: runtime });
+  const blocks = Bun.spawnSync(["git", "-C", PLATFORM, "worktree", "list", "--porcelain"]).stdout.toString().split("\n\n");
+  const checkouts = blocks.flatMap((block) => {
+    const path = block.match(/^worktree (.+)$/m)?.[1];
+    return path?.includes("/.worktrees/") ? [{ path, branch: block.match(/^branch refs\/heads\/(.+)$/m)?.[1] }] : [];
+  });
+  // Up to three branches someone owns now, one no one owns, a checkout path and a detached checkout.
+  const owned: string[][] = [];
+  let free: string[] | undefined;
+  for (const { branch } of checkouts) {
+    if (branch === undefined || (owned.length === 3 && free)) continue;
+    if (prOwner([branch], PLATFORM, env(unserved)).stdout) owned.length < 3 && owned.push([branch]);
+    else free ??= [branch];
+  }
+  const branched = checkouts.find((checkout) => checkout.branch !== undefined)!;
+  const detached = checkouts.find((checkout) => checkout.branch === undefined);
+  const cases = [
+    ...owned,
+    ...(free ? [free] : []),
+    [branched.path, "--tip", "0000000"],
+    ...(detached ? [[detached.path, "--tip", "0000000"]] : []),
+  ];
+  for (const args of cases) {
+    const before = prOwner(args, PLATFORM, env(unserved));
+    const answer = prOwner(args, PLATFORM, env(served));
+    const after = prOwner(args, PLATFORM, env(unserved));
+    console.log(`pr-owner ${args.join(" ")}\n${answer.stdout}`);
+    expect([before, after], args.join(" ")).toContainEqual(answer);
+  }
+  expect(owned.length).toBeGreaterThan(0);
+}, 180_000);
+
+test("leaves out the processes of a caller in a PID namespace of its own, as it does on its own", async () => {
+  await serving();
+  // bwrap gives the caller its own PID namespace, as the post-merge sweep's sandbox does. The shell stands in for
+  // Claude Code: its sleep works in the checkout.
+  const caller = (runtime: string, claude: boolean) => {
+    const script = `${claude ? "export CLAUDE_PID=$$; " : ""}sleep 600 & "$0" .; status=$?; kill $!; exit $status`;
+    const sandbox = ["bwrap", "--unshare-user", "--unshare-pid", "--die-with-parent", "--dev-bind", "/", "/", "--proc", "/proc", "--chdir", boxed];
+    const run = Bun.spawnSync([...sandbox, "--", "sh", "-c", script, PR_OWNER], { env: callerEnv({ runtime }) });
+    return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
+  };
+  expect(caller(served, true)).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+  expect(caller(unserved, true)).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+  expect(caller(served, false).stdout).toMatch(/^No T3 thread: process \d+ sleep; live now\n$/);
 });

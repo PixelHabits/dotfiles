@@ -1,0 +1,10 @@
+{{- if and (eq .chezmoi.os "linux") (lookPath "systemctl") (stat "/run/systemd/system") -}}
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Restarts the pr-owner server whenever its program or unit changes, so the socket never answers with old code.
+# pr-owner {{ include "dot_local/bin/executable_pr-owner" | sha256sum }}
+# pr-owner.service {{ include "dot_config/systemd/user/pr-owner.service" | sha256sum }}
+systemctl --user daemon-reload
+systemctl --user restart pr-owner.service
+{{- end }}

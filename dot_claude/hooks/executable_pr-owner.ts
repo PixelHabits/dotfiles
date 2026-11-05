@@ -8,6 +8,8 @@ import { basename, resolve } from "node:path";
 const REWRITES = new Set(["commit", "rebase", "reset", "cherry-pick", "merge", "am", "push"]);
 const CHECK_TIMEOUT_MS = 20_000;
 const HOME = process.env.HOME!;
+// Claude Code runs hooks with the session's PATH, which need not hold ~/.local/bin.
+const PR_OWNER = `${HOME}/.local/bin/pr-owner`;
 
 const ask = (reason: string): never => {
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: reason } }));
@@ -136,7 +138,7 @@ const reasons = targets(command, cwd, new Map()).flatMap(({ dir, branch }) => {
   // A folder that does not exist yet is one the command creates, and nothing else can be in it.
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
   try {
-    const check = Bun.spawnSync(["pr-owner", branch ?? dir, "--session", session], { cwd: dir, timeout: CHECK_TIMEOUT_MS });
+    const check = Bun.spawnSync([PR_OWNER, branch ?? dir, "--session", session], { cwd: dir, timeout: CHECK_TIMEOUT_MS });
     if (check.signalCode) return [`PR owner check failed for ${what}: no answer within ${CHECK_TIMEOUT_MS / 1000} s.`];
     if (check.exitCode !== 0) return [`PR owner check failed for ${what}: ${check.stderr.toString().trim()}`];
     const owners = check.stdout.toString().trim();

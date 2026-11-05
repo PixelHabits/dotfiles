@@ -6,9 +6,14 @@
 // shell counts only while a command it started runs there. Processes in a repository's main checkout do not count:
 // T3 starts every thread that has no worktree there. The caller's thread is the one in T3CODE_THREAD_ID or the one
 // running the --session.
+// With --tip, the commit the caller read as the branch's tip, it also prints a line when the branch now points
+// elsewhere, and one for the newest move of the branch or its checkout's HEAD in the last 30 minutes, leaving out the
+// moves the post-merge sweep marks as its own.
 // T3 state comes from the telemetry database, which the miner refreshes every 5 minutes.
+// `pr-owner serve` answers the same queries over a Unix socket. While $XDG_RUNTIME_DIR/pr-owner.sock exists, the CLI
+// asks it and prints its answer unchanged, so the processes and git state are always the ones the server sees.
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -16,14 +21,26 @@ const CLICKHOUSE = "http://127.0.0.1:8123/?database=otel";
 const READER = "reader";
 const PR_CACHE_MS = 5 * 60_000;
 const PROCESSES_SHOWN = 6;
+const MOVE_WINDOW_S = 30 * 60;
+// The start of the reflog message of every move the post-merge sweep makes.
+const SWEEP_MOVE = "post-merge-sweep";
+const SOCKET = "pr-owner.sock";
 const HOME = process.env.HOME!;
-const USAGE = `Usage: pr-owner [<checkout path> | <branch>] [--session <Claude session id>]
-Prints who owns the branch's open PR right now, one line per owner, or nothing. Exits 1 when the check fails.`;
+const USAGE = `Usage: pr-owner [<checkout path> | <branch>] [--session <Claude session id>] [--tip <commit>]
+       pr-owner serve --socket <path>
+Prints who owns the branch's open PR right now, one line per owner, or nothing. Exits 1 when the check fails.
+--tip names the commit the caller read as the branch's tip, or a detached checkout's HEAD. It adds a line when that
+moved since, and one for the newest move of the branch or its checkout's HEAD in the last 30 minutes.
+serve answers these queries on a Unix socket. While $XDG_RUNTIME_DIR/${SOCKET} exists, pr-owner asks it.`;
 
 type PullRequest = { number: number; url: string };
 type Worktree = { path: string; branch: string | null };
 type Process = { pid: number; name: string; thread: string | null };
 type ThreadRow = { thread_id: string; title: string; idle_seconds: number; mine: number; linked: number; asked: number };
+// What a caller sends: its arguments, cwd and T3 thread, and its own and its Claude Code's pids, as its PID namespace
+// numbers them.
+type Query = { args: string[]; cwd: string; thread: string; pid: number; claudePid: number; pidNamespace: string };
+type Answer = { code: number; stdout: string; stderr: string };
 
 const run = (command: string[], cwd: string) => {
   const result = Bun.spawnSync(command, { cwd, stderr: "pipe" });
@@ -52,14 +69,14 @@ const checkedOutBranch = (worktree: string) => {
 };
 
 // A branch name never starts with "/" or ".", so those are paths; anything else is a branch of the cwd's repository.
-const target = (arg: string) => {
+const target = (arg: string, cwd: string) => {
   if (/^[/.]/.test(arg)) {
-    if (!statSync(arg, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${arg} is not a directory`);
-    const worktree = git(resolve(arg), "rev-parse", "--show-toplevel");
+    const path = resolve(cwd, arg);
+    if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${arg} is not a directory`);
+    const worktree = git(path, "rev-parse", "--show-toplevel");
     return { dir: worktree, worktree, branch: checkedOutBranch(worktree) };
   }
-  const dir = process.cwd();
-  return { dir, worktree: worktrees(dir).find((w) => w.branch === arg)?.path ?? null, branch: arg };
+  return { dir: cwd, worktree: worktrees(cwd).find((w) => w.branch === arg)?.path ?? null, branch: arg };
 };
 
 // A remote in a local folder has no pull requests; git calls the rest "host:path" or "scheme://host/path".
@@ -93,6 +110,27 @@ const readProc = (pid: string, file: string) => {
   }
 };
 
+const readLink = (path: string) => {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
+  }
+};
+
+const processIds = () => readdirSync("/proc").filter((name) => /^\d+$/.test(name));
+
+// A caller in another PID namespace, such as a sandbox's, numbers its processes there. A process's status lists its
+// number in each namespace it belongs to, its own namespace's last.
+const hostPid = (pid: number, namespace: string) => {
+  if (pid === 0 || namespace === readlinkSync("/proc/self/ns/pid")) return pid;
+  const found = processIds().find(
+    (host) => readLink(`/proc/${host}/ns/pid`) === namespace && readProc(host, "status")?.match(/^NSpid:.*\t(\d+)$/m)?.[1] === String(pid),
+  );
+  if (found === undefined) throw new Error(`no process ${pid} in the caller's PID namespace`);
+  return Number(found);
+};
+
 // shells(5): the programs a terminal runs as its shell.
 const SHELLS = new Set(
   readFileSync("/etc/shells", "utf8")
@@ -103,26 +141,21 @@ const SHELLS = new Set(
 
 // Live processes whose working directory is in `worktree` (and not in a worktree nested inside it), minus the
 // caller's ancestors and the tree of the Claude Code process that runs the caller.
-const squatters = (worktree: string, all: Worktree[]): Process[] => {
+const squatters = (worktree: string, all: Worktree[], caller: number, claude: number): Process[] => {
   const parent = new Map<number, number>();
   const inside: number[] = [];
   const nested = all.map((w) => w.path).filter((path) => path !== worktree && path.startsWith(`${worktree}/`));
-  for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+  for (const pid of processIds()) {
     const stat = readProc(pid, "stat");
     if (!stat) continue;
     parent.set(Number(pid), Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]));
-    let cwd: string;
-    try {
-      cwd = readlinkSync(`/proc/${pid}/cwd`);
-    } catch {
-      continue;
-    }
+    const cwd = readLink(`/proc/${pid}/cwd`);
+    if (cwd === null) continue;
     const within = (root: string) => cwd === root || cwd.startsWith(`${root}/`);
     if (within(worktree) && !nested.some(within)) inside.push(Number(pid));
   }
   const ancestors = new Set<number>();
-  for (let pid = process.pid; pid > 1; pid = parent.get(pid) ?? 0) ancestors.add(pid);
-  const claude = Number(process.env.CLAUDE_PID ?? 0);
+  for (let pid = caller; pid > 0; pid = parent.get(pid) ?? 0) ancestors.add(pid);
   const ownTree = (pid: number): boolean => pid === claude || (pid > 1 && ownTree(parent.get(pid) ?? 0));
   // Chrome's helper processes clear their environment, so such a process takes its parent's thread.
   const threadOf = (pid: number): string | null => {
@@ -215,56 +248,159 @@ const threadRows = async (params: Record<string, string>): Promise<ThreadRow[]> 
 const ago = (seconds: number) =>
   seconds < 3600 ? `${Math.max(1, Math.round(seconds / 60))}m` : seconds < 172800 ? `${Math.round(seconds / 3600)}h` : `${Math.round(seconds / 86400)}d`;
 
-const caller = process.env.T3CODE_THREAD_ID ?? "";
+// The newest move of a ref, leaving out the sweep's, as its unix time and reflog message.
+const lastMove = (dir: string, ref: string) => {
+  if (Bun.spawnSync(["git", "-C", dir, "reflog", "exists", ref]).exitCode !== 0) return null;
+  for (const line of git(dir, "reflog", "show", "--date=unix", "--format=%gd%x09%gs", ref, "--").split("\n")) {
+    const [, time, message = ""] = line.match(/@\{(\d+)\}(?:\t(.*))?$/) ?? [];
+    if (time !== undefined && !message.startsWith(SWEEP_MOVE)) return { time: Number(time), message };
+  }
+  return null;
+};
 
-try {
-  const { values, positionals } = parseArgs({
-    allowPositionals: true,
-    options: { session: { type: "string", default: "" }, help: { type: "boolean", short: "h" } },
-  });
-  if (values.help) {
-    console.log(USAGE);
-    process.exit(0);
-  }
-  const { dir, worktree, branch } = target(positionals[0] ?? process.cwd());
-  const prs = branch ? pullRequests(dir, branch) : [];
-  const processes = worktree && !mainCheckout(worktree) ? squatters(worktree, worktrees(dir)) : [];
-  const numbers = prs.map((pr) => pr.number).join("|");
-  const branchWord = `(^|[^\\w./-])${branch?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w./-]|$)`;
-  const rows = await threadRows({
-    session: values.session,
-    thread: caller,
-    urls: JSON.stringify(prs.map((pr) => pr.url)),
-    pattern: numbers ? `(?i)(#|\\bPR\\s*#?|/pull/)(${numbers})\\b|${branchWord}` : "",
-    threads: JSON.stringify([...new Set(processes.flatMap((p) => p.thread ?? []))]),
-  });
-  const mine = new Set([caller, ...rows.filter((row) => row.mine).map((row) => row.thread_id)]);
-  const prNames = prs.map((pr) => `#${pr.number}`).join(", ");
-  const processText = (thread: string | null) => {
-    const own = processes.filter((p) => p.thread === thread);
-    const shown = own.slice(0, PROCESSES_SHOWN).map((p) => `${p.pid} ${p.name}`);
-    if (own.length > PROCESSES_SHOWN) shown.push(`${own.length - PROCESSES_SHOWN} more`);
-    return own.length ? [`process${own.length > 1 ? "es" : ""} ${shown.join(", ")}`] : [];
-  };
-  const lines = rows
-    .filter((row) => !row.mine)
-    .sort((a, b) => a.idle_seconds - b.idle_seconds)
-    .map((row) => {
-      const signals = [
-        ...(row.linked ? [`links ${prNames}`] : []),
-        ...(row.asked ? [`pending question names ${prNames} or ${branch}`] : []),
-        ...processText(row.thread_id),
-      ];
-      return `${row.title} t3-thread://v1/${row.thread_id}: ${signals.join("; ")}; active ${ago(row.idle_seconds)} ago`;
+// What --tip adds: a line when the branch, or a detached checkout's HEAD, is no longer at the tip the caller read, and
+// one for the newest move of the branch or its checkout's HEAD in the window. A branch with no local ref has neither.
+const moved = (dir: string, worktree: string | null, branch: string | null, tip: string) => {
+  const refs = [
+    ...(branch ? [{ name: branch, dir, ref: `refs/heads/${branch}` }] : []),
+    ...(worktree ? [{ name: `HEAD in ${worktree}`, dir: worktree, ref: "HEAD" }] : []),
+  ];
+  const lines: string[] = [];
+  const tipped = refs[0]!;
+  const current = Bun.spawnSync(["git", "-C", tipped.dir, "rev-parse", "--verify", "--quiet", `${tipped.ref}^{commit}`]).stdout.toString().trim();
+  if (current && !current.startsWith(tip.toLowerCase())) lines.push(`${tipped.name} moved: tip is ${current}, not ${tip}`);
+  const now = Temporal.Now.instant().epochMilliseconds / 1000;
+  const newest = refs
+    .flatMap(({ name, dir, ref }) => {
+      const move = lastMove(dir, ref);
+      return move ? [{ name, ...move }] : [];
+    })
+    .sort((a, b) => b.time - a.time)[0];
+  if (newest && now - newest.time < MOVE_WINDOW_S)
+    lines.push(`${newest.name} moved ${ago(now - newest.time)} ago: ${newest.message || "(no message)"}`);
+  return lines;
+};
+
+const failure = (error: unknown): Answer => ({
+  code: 1,
+  stdout: "",
+  stderr: `pr-owner: ${error instanceof Error ? error.message : String(error)}\n`,
+});
+
+const answer = async (query: Query): Promise<Answer> => {
+  try {
+    const { values, positionals } = parseArgs({
+      args: query.args,
+      allowPositionals: true,
+      options: { session: { type: "string", default: "" }, tip: { type: "string" }, help: { type: "boolean", short: "h" } },
     });
-  const known = new Set(rows.map((row) => row.thread_id));
-  for (const thread of new Set(processes.map((p) => p.thread))) {
-    if (thread === null || mine.has(thread) || known.has(thread)) continue;
-    lines.push(`(thread not in telemetry yet) t3-thread://v1/${thread}: ${processText(thread)[0]}; live now`);
+    if (values.help) return { code: 0, stdout: `${USAGE}\n`, stderr: "" };
+    const { tip } = values;
+    if (tip !== undefined && !/^[0-9a-f]{4,64}$/i.test(tip)) throw new Error(`--tip ${tip} is not a commit id`);
+    const caller = query.thread;
+    const { dir, worktree, branch } = target(positionals[0] ?? query.cwd, query.cwd);
+    const prs = branch ? pullRequests(dir, branch) : [];
+    const processes =
+      worktree && !mainCheckout(worktree)
+        ? squatters(worktree, worktrees(dir), hostPid(query.pid, query.pidNamespace), hostPid(query.claudePid, query.pidNamespace))
+        : [];
+    const numbers = prs.map((pr) => pr.number).join("|");
+    const branchWord = `(^|[^\\w./-])${branch?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w./-]|$)`;
+    const rows = await threadRows({
+      session: values.session,
+      thread: caller,
+      urls: JSON.stringify(prs.map((pr) => pr.url)),
+      pattern: numbers ? `(?i)(#|\\bPR\\s*#?|/pull/)(${numbers})\\b|${branchWord}` : "",
+      threads: JSON.stringify([...new Set(processes.flatMap((p) => p.thread ?? []))]),
+    });
+    const mine = new Set([caller, ...rows.filter((row) => row.mine).map((row) => row.thread_id)]);
+    const prNames = prs.map((pr) => `#${pr.number}`).join(", ");
+    const processText = (thread: string | null) => {
+      const own = processes.filter((p) => p.thread === thread);
+      const shown = own.slice(0, PROCESSES_SHOWN).map((p) => `${p.pid} ${p.name}`);
+      if (own.length > PROCESSES_SHOWN) shown.push(`${own.length - PROCESSES_SHOWN} more`);
+      return own.length ? [`process${own.length > 1 ? "es" : ""} ${shown.join(", ")}`] : [];
+    };
+    const lines = rows
+      .filter((row) => !row.mine)
+      .sort((a, b) => a.idle_seconds - b.idle_seconds)
+      .map((row) => {
+        const signals = [
+          ...(row.linked ? [`links ${prNames}`] : []),
+          ...(row.asked ? [`pending question names ${prNames} or ${branch}`] : []),
+          ...processText(row.thread_id),
+        ];
+        return `${row.title} t3-thread://v1/${row.thread_id}: ${signals.join("; ")}; active ${ago(row.idle_seconds)} ago`;
+      });
+    const known = new Set(rows.map((row) => row.thread_id));
+    for (const thread of new Set(processes.map((p) => p.thread))) {
+      if (thread === null || mine.has(thread) || known.has(thread)) continue;
+      lines.push(`(thread not in telemetry yet) t3-thread://v1/${thread}: ${processText(thread)[0]}; live now`);
+    }
+    if (processes.some((p) => p.thread === null)) lines.push(`No T3 thread: ${processText(null)[0]}; live now`);
+    if (tip !== undefined) lines.push(...moved(dir, worktree, branch, tip));
+    return { code: 0, stdout: lines.length ? `${lines.join("\n")}\n` : "", stderr: "" };
+  } catch (error) {
+    return failure(error);
   }
-  if (processes.some((p) => p.thread === null)) lines.push(`No T3 thread: ${processText(null)[0]}; live now`);
-  if (lines.length) console.log(lines.join("\n"));
+};
+
+// A query as the CLI sends it; the server refuses anything else.
+const parseQuery = (body: unknown): Query | null => {
+  const { args, cwd, thread, pid, claudePid, pidNamespace } = (body ?? {}) as Partial<Record<keyof Query, unknown>>;
+  if (!Array.isArray(args) || !args.every((arg): arg is string => typeof arg === "string")) return null;
+  if (typeof cwd !== "string" || typeof thread !== "string" || typeof pidNamespace !== "string") return null;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || typeof claudePid !== "number" || !Number.isInteger(claudePid)) return null;
+  return { args, cwd, thread, pid, claudePid, pidNamespace };
+};
+
+const serve = (socket: string) => {
+  // A server that was killed leaves its socket behind, and listening on that path would fail.
+  rmSync(socket, { force: true });
+  const server = Bun.serve({
+    unix: socket,
+    fetch: async (request) => {
+      const query = parseQuery(await request.json().catch(() => null));
+      return query ? Response.json(await answer(query)) : new Response("expected a pr-owner query as JSON", { status: 400 });
+    },
+  });
+  // Stopping removes the socket.
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => void server.stop(true).then(() => process.exit(0)));
+};
+
+const ask = async (socket: string, query: Query): Promise<Answer> => {
+  const response = await fetch("http://localhost/", { unix: socket, method: "POST", body: JSON.stringify(query) }).catch((error: unknown) => {
+    throw new Error(`${socket}: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  const body = await response.text();
+  if (!response.ok) throw new Error(`${socket}: ${response.status} ${body}`);
+  const { code, stdout, stderr } = JSON.parse(body) as Partial<Record<keyof Answer, unknown>>;
+  if (typeof code !== "number" || typeof stdout !== "string" || typeof stderr !== "string") throw new Error(`${socket}: unexpected answer ${body}`);
+  return { code, stdout, stderr };
+};
+
+const args = process.argv.slice(2);
+try {
+  if (args[0] === "serve") {
+    const { values } = parseArgs({ args: args.slice(1), options: { socket: { type: "string" } } });
+    if (values.socket === undefined) throw new Error("serve needs --socket <path>");
+    serve(values.socket);
+  } else {
+    const query: Query = {
+      args,
+      cwd: process.cwd(),
+      thread: process.env.T3CODE_THREAD_ID ?? "",
+      pid: process.pid,
+      claudePid: Number(process.env.CLAUDE_PID) || 0,
+      pidNamespace: readlinkSync("/proc/self/ns/pid"),
+    };
+    const socket = process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, SOCKET) : null;
+    const { code, stdout, stderr } = socket && statSync(socket, { throwIfNoEntry: false }) ? await ask(socket, query) : await answer(query);
+    process.stdout.write(stdout);
+    process.stderr.write(stderr);
+    process.exitCode = code;
+  }
 } catch (error) {
-  console.error(`pr-owner: ${error instanceof Error ? error.message : String(error)}`);
-  process.exit(1);
+  process.stderr.write(failure(error).stderr);
+  process.exitCode = 1;
 }

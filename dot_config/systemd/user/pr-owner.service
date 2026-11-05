@@ -1,0 +1,10 @@
+[Unit]
+Description=pr-owner answers on a Unix socket
+
+[Service]
+ExecStart=%h/.local/bin/pr-owner serve --socket %t/pr-owner.sock
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

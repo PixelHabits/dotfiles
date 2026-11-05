@@ -36,6 +36,8 @@ workstation-bootstrap.md
 .config/environment.d/
 .config/containers/systemd/
 .config/cliproxy/
+.config/systemd/user/pr-owner.service
+.config/systemd/user/default.target.wants/pr-owner.service
 {{- end }}
 
 # ════════════════════════════════════════════════════════════
