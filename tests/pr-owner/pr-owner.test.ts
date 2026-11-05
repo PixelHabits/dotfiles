@@ -1,10 +1,11 @@
 // Runs the PreToolUse hook as Claude Code does, against a scratch repository whose only remote is a local folder, so no
 // PR lookup and no real branch is involved. Reads the live telemetry database as the read-only reader user. The
 // socket tests also read the real platform repository and its PRs, without writing to either.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { work } from "../../dot_local/bin/executable_pr-owner";
 
 const SOURCE = join(import.meta.dir, "../..");
 const HOOK = join(SOURCE, "dot_claude/hooks/executable_pr-owner.ts");
@@ -93,6 +94,32 @@ const prOwner = (args: string[], cwd: string, env: Record<string, string | undef
 };
 
 const sha = (dir: string) => Bun.spawnSync(["git", "-C", dir, "rev-parse", "HEAD"]).stdout.toString().trim();
+
+// The platform repository's linked worktrees, with the branch each has checked out.
+const platformCheckouts = () =>
+  Bun.spawnSync(["git", "-C", PLATFORM, "worktree", "list", "--porcelain"])
+    .stdout.toString()
+    .split("\n\n")
+    .flatMap((block) => {
+      const path = block.match(/^worktree (.+)$/m)?.[1];
+      return path?.includes("/.worktrees/") ? [{ path, branch: block.match(/^branch refs\/heads\/(.+)$/m)?.[1] }] : [];
+    });
+
+const clickhouse = async (sql: string): Promise<Record<string, string>[]> => {
+  const password =
+    process.env.CLICKHOUSE_READER_PASSWORD ??
+    readFileSync(join(REAL_HOME, ".config/agent-telemetry/clickhouse-reader.env"), "utf8")
+      .match(/^CLICKHOUSE_READER_PASSWORD=(.*)$/m)![1]!
+      .replace(/^(["'])(.*)\1$/, "$2");
+  const response = await fetch("http://127.0.0.1:8123/?database=otel", {
+    method: "POST",
+    headers: { "X-ClickHouse-User": "reader", "X-ClickHouse-Key": password },
+    body: `${sql} FORMAT JSONEachRow`,
+  });
+  const body = await response.text();
+  expect(response.ok, body).toBe(true);
+  return body.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+};
 
 test("asks before a commit in a worktree where another thread's process runs", () => {
   const output = hook("git commit -m test");
@@ -256,11 +283,7 @@ const serving = async () => {
 test("answers through the socket as it does on its own, for real platform branches", async () => {
   await serving();
   const env = (runtime: string) => ({ ...process.env, XDG_RUNTIME_DIR: runtime });
-  const blocks = Bun.spawnSync(["git", "-C", PLATFORM, "worktree", "list", "--porcelain"]).stdout.toString().split("\n\n");
-  const checkouts = blocks.flatMap((block) => {
-    const path = block.match(/^worktree (.+)$/m)?.[1];
-    return path?.includes("/.worktrees/") ? [{ path, branch: block.match(/^branch refs\/heads\/(.+)$/m)?.[1] }] : [];
-  });
+  const checkouts = platformCheckouts();
   // Up to three branches someone owns now, one no one owns, a checkout path and a detached checkout.
   const owned: string[][] = [];
   let free: string[] | undefined;
@@ -300,4 +323,86 @@ test("leaves out the processes of a caller in a PID namespace of its own, as it 
   expect(caller(served, true)).toEqual({ exitCode: 0, stdout: "", stderr: "" });
   expect(caller(unserved, true)).toEqual({ exitCode: 0, stdout: "", stderr: "" });
   expect(caller(served, false).stdout).toMatch(/^No T3 thread: process \d+ sleep; live now\n$/);
+});
+
+test("drops a thread that links the PR once it has been idle 2 hours, for real platform branches", () => {
+  const env = { ...process.env, XDG_RUNTIME_DIR: unserved };
+  for (const { branch } of platformCheckouts()) {
+    if (branch === undefined) continue;
+    for (const line of prOwner([branch], PLATFORM, env).stdout.split("\n"))
+      if (line.includes(": links #")) expect(line, branch).toMatch(/; active (\d+m|[12]h) ago$/);
+  }
+}, 180_000);
+
+test("names a session whose tool calls in the last 30 minutes ran in the worktree, unless it is the caller's", async () => {
+  // Claude sessions by their newest tool call's working directory in the last 25 minutes, with their T3 thread.
+  const sessions = await clickhouse(`
+    SELECT r.session_id AS session, JSONExtractString(r.record, 'cwd') AS cwd, ifNull(any(m.thread_id), '') AS thread
+    FROM claude_records AS r LEFT JOIN t3_session_map AS m ON m.native_session_id = r.session_id
+    WHERE r.ts > now64(3) - INTERVAL 25 MINUTE AND r.type = 'assistant' AND position(r.record, '"type":"tool_use"') > 0
+    GROUP BY session, cwd ORDER BY max(r.ts) DESC`);
+  const worked = sessions.find(({ cwd }) => {
+    const dirs = Bun.spawnSync(["git", "-C", cwd!, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]);
+    const [gitDir, commonDir] = dirs.stdout.toString().trim().split("\n");
+    return dirs.exitCode === 0 && gitDir !== commonDir;
+  });
+  expect(worked, "a Claude session that ran a tool in a linked worktree in the last 25 minutes").toBeDefined();
+  const { session, cwd, thread } = worked!;
+  const owner = thread ? `t3-thread://v1/${thread}` : `session ${session}`;
+  const lines = prOwner([cwd!], cwd!).stdout.split("\n");
+  expect(lines.find((line) => line.includes(owner))).toMatch(/[:;] \d+ tool calls? in the worktree;/);
+  expect(prOwner([cwd!, "--session", session!], cwd!).stdout).not.toContain(owner);
+});
+
+// Sessions in the telemetry of 2026-11-04 and 2026-11-05 (UTC).
+const DEVELOPMENT = "ddc7d2e0-e3d2-45a7-a2b9-125b47908bc3";
+const VENDOR_CREATE_WORK = "5f82d327-ddaf-4be9-9927-d30a81b05600";
+const VENDOR_CREATE_REVIEW = "104fc7d8-a81c-4c0e-af67-7d8961879e4f";
+const VENDOR_CREATE_REBASE = "8ff1bb9b-c4dd-49e6-9535-91c9c6ab13d9";
+const VENDOR_CREATE_CODEX_REVIEW = "01a1a99b-e0e7-7b02-988a-83059eff366c";
+const SWEEP_CODEX_AUDIT = "01a1a98f-59fd-7321-8ecc-d081685c65dd";
+const STORES_WORK = "24b06bb6-dd8f-4762-85c8-7f69d8d21926";
+const STORE_LOGOS = "06c14d5c-258f-4221-97a8-3b4f17ba9182";
+const STACK_REBASE = "541a7f4e-8bd4-446c-9b02-148907ddd8c8";
+const HEAD_SURVEY = "0b6c0f68-edb4-42ce-8eba-3069e6cb8695";
+const SCRIPTC_CODEX = "01a1a192-8d08-7ec2-a949-e841fb03455b";
+
+// The sessions whose tool calls worked in a platform worktree in the 30 minutes before `instant`, by the telemetry.
+const workingAt = async (instant: string, checkout: string) => {
+  setSystemTime(Temporal.Instant.from(instant).epochMilliseconds);
+  try {
+    return (await work(join(PLATFORM, ".worktrees", checkout), "")).map(({ session_id }) => session_id).sort();
+  } finally {
+    setSystemTime();
+  }
+};
+
+test("leaves out a session that names a worktree only in its calls' text, by recorded telemetry", async () => {
+  // The pr-owner development session named #145's, #188's, #225's and #158's worktrees in queries and a bun -e script.
+  for (const instant of ["2026-11-05T03:20:00Z", "2026-11-05T03:40:00Z"]) {
+    expect(await workingAt(instant, "data-grid"), instant).toEqual([]);
+    expect(await workingAt(instant, "data-grid-autosize"), instant).toEqual([]);
+    expect(await workingAt(instant, "stores"), instant).toEqual([]);
+  }
+  expect(await workingAt("2026-11-05T03:20:00Z", "vendor-create")).toEqual(
+    [VENDOR_CREATE_WORK, VENDOR_CREATE_REVIEW, VENDOR_CREATE_CODEX_REVIEW].sort(),
+  );
+  // The store logo session, in the main checkout, wrote a script whose text names #158's worktree.
+  expect(await workingAt("2026-11-05T01:30:00Z", "stores")).toEqual([]);
+});
+
+test("names the sessions that worked in a worktree, by recorded telemetry", async () => {
+  // #225: sessions working in it, a review that entered it with cd, a Codex review with it as workdir, and a Codex
+  // audit that ran git -C on it.
+  expect(await workingAt("2026-11-05T02:50:00Z", "vendor-create")).toEqual(
+    [VENDOR_CREATE_WORK, VENDOR_CREATE_REVIEW, VENDOR_CREATE_REBASE, VENDOR_CREATE_CODEX_REVIEW, SWEEP_CODEX_AUDIT].sort(),
+  );
+  // #158: a session working in it, and the store logo session, which entered it with cd.
+  expect(await workingAt("2026-11-04T22:50:00Z", "stores")).toEqual([STORE_LOGOS, STORES_WORK].sort());
+  // #158: a stack rebase that entered it with cd, and a survey whose git -C loop ran 27 minutes before.
+  expect(await workingAt("2026-11-05T00:00:00Z", "stores")).toEqual([HEAD_SURVEY, STACK_REBASE].sort());
+  // #225: two sessions that ran git -C on each worktree in a for loop.
+  expect(await workingAt("2026-11-04T23:36:00Z", "vendor-create")).toEqual([HEAD_SURVEY, STACK_REBASE].sort());
+  // A Codex command that ran git -C in a script it handed zsh -c.
+  expect(await workingAt("2026-11-03T13:24:00Z", "scriptc-spike-runner")).toEqual([SCRIPTC_CODEX]);
 });

@@ -1,11 +1,13 @@
 #!/usr/bin/env -S bun --no-env-file --config=/dev/null
 // Prints who owns a branch's open PR right now, one line per owner, or nothing.
 // An owner is a T3 thread outside the caller's delegation tree that links the PR, is not settled or deleted and was
-// active in the last day; a thread with a pending question that names the PR or its branch; or a live process, outside
-// the caller's own process tree and delegation tree, whose working directory is in the branch's worktree; a terminal's
-// shell counts only while a command it started runs there. Processes in a repository's main checkout do not count:
-// T3 starts every thread that has no worktree there. The caller's thread is the one in T3CODE_THREAD_ID or the one
-// running the --session.
+// active in the last 2 hours; a thread with a pending question that names the PR or its branch; a Claude or Codex
+// session, other than the --session and outside the caller's delegation tree, whose tool calls in the last 30 minutes
+// worked in the branch's worktree: ran there, entered it with cd, git -C or bun --cwd, or edited a file in it; a path
+// that only appears in a call's text does not count; or a live process, outside the caller's own process tree and
+// delegation tree, whose working directory is in the branch's worktree; a terminal's shell counts only while a command
+// it started runs there. Work in a repository's main checkout does not count: T3 starts every thread that has no
+// worktree there. The caller's thread is the one in T3CODE_THREAD_ID or the one running the --session.
 // With --tip, the commit the caller read as the branch's tip, it also prints a line when the branch now points
 // elsewhere, and one for the newest move of the branch or its checkout's HEAD in the last 30 minutes, leaving out the
 // moves the post-merge sweep marks as its own.
@@ -36,7 +38,13 @@ serve answers these queries on a Unix socket. While $XDG_RUNTIME_DIR/${SOCKET} e
 type PullRequest = { number: number; url: string };
 type Worktree = { path: string; branch: string | null };
 type Process = { pid: number; name: string; thread: string | null };
-type ThreadRow = { thread_id: string; title: string; idle_seconds: number; mine: number; linked: number; asked: number };
+// A session with no T3 thread has an empty thread_id and its agent and id as its title.
+type ThreadRow = { thread_id: string; title: string; idle_seconds: number; mine: number; linked: number; asked: number; calls: number };
+// A recent tool call that may work in the worktree: its age in seconds, the directory it ran in, the workdir it gave
+// relative to that, its shell command, and the files it edits.
+type Call = { agent: string; session_id: string; id: string; age: number; cwd: string; workdir: string; command: string; files: string[] };
+// A session whose recent tool calls worked in the worktree.
+type Work = { agent: string; session_id: string; calls: number; idle_seconds: number };
 // What a caller sends: its arguments, cwd and T3 thread, and its own and its Claude Code's pids, as its PID namespace
 // numbers them.
 type Query = { args: string[]; cwd: string; thread: string; pid: number; claudePid: number; pidNamespace: string };
@@ -213,6 +221,15 @@ WITH RECURSIVE
   tree AS (
     SELECT thread_id FROM ancestors
     UNION ALL SELECT d.thread_id FROM delegations AS d INNER JOIN tree AS t ON d.parent_thread_id = t.thread_id
+  ),
+  work AS (
+    SELECT w.agent AS agent, w.session_id AS session_id, w.calls AS calls, w.idle_seconds AS idle_seconds
+    FROM (SELECT arrayJoin(JSONExtract({work:String}, 'Array(Tuple(agent String, session_id String, calls UInt32, idle_seconds UInt32))')) AS w)
+  ),
+  mapped AS (SELECT native_session_id, thread_id AS worked_thread FROM t3_session_map WHERE thread_id IS NOT NULL),
+  worked AS (
+    SELECT worked_thread, toUInt32(sum(w.calls)) AS thread_calls
+    FROM work AS w INNER JOIN mapped AS m ON m.native_session_id = w.session_id GROUP BY worked_thread
   )
 SELECT
   thread_id,
@@ -224,13 +241,61 @@ SELECT
     AND (JSONExtractString(payload_json, 'settledOverride') = 'active'
       OR (JSONExtractString(payload_json, 'settledOverride') = '' AND JSONExtractString(payload_json, 'settledAt') = ''))
     AND deleted_at IS NULL
-    AND updated_at > now64(3) - INTERVAL 1 DAY AS linked,
-  thread_id IN (SELECT thread_id FROM questions) AS asked
-FROM t3_threads FINAL
-WHERE linked OR asked OR has(JSONExtract({threads:String}, 'Array(String)'), thread_id)
+    AND updated_at > now64(3) - INTERVAL 2 HOUR AS linked,
+  thread_id IN (SELECT thread_id FROM questions) AS asked,
+  thread_calls AS calls
+FROM t3_threads FINAL LEFT JOIN worked ON worked_thread = thread_id
+WHERE linked OR asked OR calls > 0 OR has(JSONExtract({threads:String}, 'Array(String)'), thread_id)
+UNION ALL
+SELECT '', concat(agent, ' session ', session_id), idle_seconds, 0, 0, 0, calls
+FROM work WHERE session_id NOT IN (SELECT native_session_id FROM mapped)
 FORMAT JSONEachRow`;
 
-const threadRows = async (params: Record<string, string>): Promise<ThreadRow[]> => {
+// The tool calls of the 30 minutes before {now} that ran in {worktree}, or whose command, workdir or edited files name
+// its folder. The tool_calls view groups every call before it filters, about 20 s, so Claude's calls come from the
+// records, without FINAL (about 5 s; the call id drops a repeated version). A Claude record carries its working
+// directory; a fork's copies of its parent's records keep the parent's times. Codex's OpenTelemetry events hold each
+// command and patch with the arguments it ran with, those a code-mode script computes included; without a workdir it
+// runs in its conversation's newest turn's directory.
+const CALLS_SQL = `
+WITH
+  fromUnixTimestamp64Milli({now:Int64}) AS until,
+  until - INTERVAL 30 MINUTE AS since,
+  codex AS (
+    SELECT LogAttributes['conversation.id'] AS session_id, LogAttributes['call_id'] AS id, Timestamp AS ts,
+      LogAttributes['tool_name'] AS tool, LogAttributes['arguments'] AS arguments
+    FROM otel_logs
+    WHERE Timestamp > since AND Timestamp <= until AND LogAttributes['event.name'] = 'codex.tool_result'
+      AND tool IN ('exec_command', 'apply_patch')
+  ),
+  turns AS (
+    SELECT conversation_id AS session_id, argMax(JSONExtractString(record, 'payload', 'cwd'), ts) AS cwd
+    FROM codex_rollout_records
+    WHERE type = 'turn_context' AND ts <= until AND conversation_id IN (SELECT session_id FROM codex)
+    GROUP BY conversation_id
+  ),
+  calls AS (
+    SELECT 'Claude' AS agent, session_id, JSONExtractString(block, 'id') AS id, ts, JSONExtractString(record, 'cwd') AS cwd,
+      '' AS workdir, JSONExtractString(block, 'name') AS tool,
+      if(match(tool, '(^|_)Bash$'), JSONExtractString(block, 'input', 'command'), '') AS command,
+      if(match(tool, '(^|_)(Edit|Write)$'), [JSONExtractString(block, 'input', 'file_path')], []) AS files
+    FROM claude_records ARRAY JOIN JSONExtractArrayRaw(record, 'message', 'content') AS block
+    WHERE ts > since AND ts <= until AND type = 'assistant' AND NOT JSONHas(record, 'forkedFrom')
+      AND JSONExtractString(block, 'type') = 'tool_use'
+    UNION ALL
+    SELECT 'Codex', c.session_id, c.id, c.ts, t.cwd, JSONExtractString(c.arguments, 'workdir'), c.tool,
+      if(c.tool = 'exec_command', JSONExtractString(c.arguments, 'cmd'), ''),
+      extractAll(if(c.tool = 'apply_patch', c.arguments, ''), '(?m)^[*]{3} (?:(?:Add|Update|Delete) File|Move to): (.+)$')
+    FROM codex AS c INNER JOIN turns AS t ON t.session_id = c.session_id
+  )
+SELECT agent, session_id, id, toUInt32(dateDiff('second', ts, until)) AS age, cwd, workdir, command, files
+FROM calls
+WHERE session_id != {session:String} AND notEmpty(cwd)
+  AND (startsWith(concat(cwd, '/'), concat({worktree:String}, '/'))
+    OR position(concat(workdir, ' ', command, ' ', arrayStringConcat(files, ' ')), {name:String}) > 0)
+FORMAT JSONEachRow`;
+
+const select = async <Row,>(sql: string, params: Record<string, string>): Promise<Row[]> => {
   const url = new URL(CLICKHOUSE);
   // ClickHouse reads parameter values in its escaped text format, so a backslash would start an escape sequence.
   const escaped = (value: string) => value.replace(/[\\\t\n\r']/g, (c) => ({ "\t": "\\t", "\n": "\\n", "\r": "\\r" })[c] ?? `\\${c}`);
@@ -238,11 +303,102 @@ const threadRows = async (params: Record<string, string>): Promise<ThreadRow[]> 
   const response = await fetch(url, {
     method: "POST",
     headers: { "X-ClickHouse-User": READER, "X-ClickHouse-Key": readerPassword() },
-    body: THREADS_SQL,
+    body: sql,
   });
   const body = await response.text();
   if (!response.ok) throw new Error(`ClickHouse ${response.status}: ${body.split("\n")[0]}`);
   return body === "" ? [] : body.trim().split("\n").map((line) => JSON.parse(line));
+};
+
+// Shell words, each with its quoted parts, and the operators between commands. A quote ends with its line, so an
+// apostrophe in a comment cannot hide the commands after it. A redirection such as `2>&1` stays one word.
+const WORDS = /(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[<>]&|[^\s;&|()"'])+|\n|[;&|()]+/g;
+// A heredoc's start; its text runs to the line that holds only the closing word.
+const HEREDOC = /(?<!<)<<(-?)\s*(["']?)([A-Za-z_][\w.-]*)\2/g;
+
+// The directories a shell command enters: each `cd` or `pushd` target, and each `git -C` and `bun --cwd` target, in the
+// command and in a script it hands a shell with -c. A variable the command sets, a for loop's included, takes each of
+// its values. Quoted words and heredoc text are data, not commands.
+const entered = (command: string, cwd: string): string[] => {
+  const lines: string[] = [];
+  const closings: { tabs: boolean; word: string }[] = [];
+  for (const line of command.split("\n")) {
+    if (closings.length) {
+      if ((closings[0]!.tabs ? line.replace(/^\t+/, "") : line) === closings[0]!.word) closings.shift();
+      continue;
+    }
+    for (const [, dash, , word] of line.matchAll(HEREDOC)) closings.push({ tabs: dash === "-", word: word! });
+    lines.push(line);
+  }
+  const words = [...lines.join("\n").matchAll(WORDS)].map(([word]) => word);
+  const operator = (word: string | undefined) => word === undefined || /^[\n;&|()]+$/.test(word);
+  const vars = new Map<string, string[]>();
+  const dirs: string[] = [];
+  let dir = cwd;
+  // Every value a word can take, one per combination of its variables' values.
+  const expand = (word: string) =>
+    word
+      .replace(/["']/g, "")
+      .replace(/^~(?=\/|$)/, HOME)
+      .split(/(\$\{\w+\}|\$\w+)/)
+      .reduce<string[]>(
+        (heads, part) => {
+          const name = part.match(/^\$\{?(\w+)\}?$/)?.[1];
+          const values = name === undefined ? [part] : (vars.get(name) ?? (name === "HOME" ? [HOME] : name === "PWD" ? [dir] : [part]));
+          return heads.flatMap((head) => values.map((value) => head + value));
+        },
+        [""],
+      );
+  const enter = (word: string) => expand(word).map((path) => resolve(dir, path));
+  for (let at = 0; at < words.length; at++) {
+    const word = words[at]!;
+    const assigned = word.match(/^([A-Za-z_]\w*)=(.*)$/s);
+    if (assigned) vars.set(assigned[1]!, expand(assigned[2]!));
+    else if (word === "for" && words[at + 2] === "in") {
+      const name = words[at + 1]!;
+      const values: string[] = [];
+      for (at += 3; !operator(words[at]); at++) values.push(...expand(words[at]!));
+      vars.set(name, values);
+    } else if (/^-[a-z]*c$/.test(word) && SHELLS.has(basename(words[at - 1] ?? "")) && !operator(words[at + 1]))
+      dirs.push(...entered(words[++at]!.replace(/^(["'])([^]*)\1$/, "$2"), dir));
+    else if ((word === "cd" || word === "pushd") && !operator(words[at + 1]) && !words[at + 1]!.startsWith("-")) {
+      const targets = enter(words[++at]!);
+      dirs.push(...targets);
+      dir = targets[0] ?? dir;
+    } else if (word === "git" || word.endsWith("/git"))
+      for (let option = at + 1; words[option]?.startsWith("-"); option++) {
+        if (words[option] === "-C" && !operator(words[option + 1])) dirs.push(...enter(words[++option]!));
+        else if (words[option] === "-c") option++;
+      }
+    else if (word === "bun" || word.endsWith("/bun"))
+      for (let arg = at + 1; !operator(words[arg]); arg++) {
+        if (words[arg] === "--cwd" && !operator(words[arg + 1])) dirs.push(...enter(words[++arg]!));
+        else if (words[arg]!.startsWith("--cwd=")) dirs.push(...enter(words[arg]!.slice(6)));
+      }
+  }
+  return dirs;
+};
+
+// The sessions other than `session` whose tool calls of the last 30 minutes worked in `worktree`: ran there, entered it,
+// or edited a file in it. A path that only appears in a call's text, such as a query, a script or a fixture, is no work.
+export const work = async (worktree: string, session: string): Promise<Work[]> => {
+  const calls = await select<Call>(CALLS_SQL, {
+    now: String(Temporal.Now.instant().epochMilliseconds),
+    worktree,
+    name: basename(worktree),
+    session,
+  });
+  const within = (path: string) => path === worktree || path.startsWith(`${worktree}/`);
+  const sessions = new Map<string, { agent: string; ids: Set<string>; idle: number }>();
+  for (const { agent, session_id, id, age, cwd, workdir, command, files } of calls) {
+    const dir = resolve(cwd, workdir);
+    if (![dir, ...entered(command, dir), ...files.map((file) => resolve(dir, file))].some(within)) continue;
+    const found = sessions.get(session_id) ?? { agent, ids: new Set<string>(), idle: age };
+    found.ids.add(id);
+    found.idle = Math.min(found.idle, age);
+    sessions.set(session_id, found);
+  }
+  return [...sessions].map(([session_id, { agent, ids, idle }]) => ({ agent, session_id, calls: ids.size, idle_seconds: idle }));
 };
 
 const ago = (seconds: number) =>
@@ -300,18 +456,19 @@ const answer = async (query: Query): Promise<Answer> => {
     const caller = query.thread;
     const { dir, worktree, branch } = target(positionals[0] ?? query.cwd, query.cwd);
     const prs = branch ? pullRequests(dir, branch) : [];
-    const processes =
-      worktree && !mainCheckout(worktree)
-        ? squatters(worktree, worktrees(dir), hostPid(query.pid, query.pidNamespace), hostPid(query.claudePid, query.pidNamespace))
-        : [];
+    const watched = worktree && !mainCheckout(worktree) ? worktree : null;
+    const processes = watched
+      ? squatters(watched, worktrees(dir), hostPid(query.pid, query.pidNamespace), hostPid(query.claudePid, query.pidNamespace))
+      : [];
     const numbers = prs.map((pr) => pr.number).join("|");
-    const branchWord = `(^|[^\\w./-])${branch?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w./-]|$)`;
-    const rows = await threadRows({
+    const branchWord = `(^|[^\\w./-])${RegExp.escape(branch ?? "")}([^\\w./-]|$)`;
+    const rows = await select<ThreadRow>(THREADS_SQL, {
       session: values.session,
       thread: caller,
       urls: JSON.stringify(prs.map((pr) => pr.url)),
       pattern: numbers ? `(?i)(#|\\bPR\\s*#?|/pull/)(${numbers})\\b|${branchWord}` : "",
       threads: JSON.stringify([...new Set(processes.flatMap((p) => p.thread ?? []))]),
+      work: JSON.stringify(watched ? await work(watched, values.session) : []),
     });
     const mine = new Set([caller, ...rows.filter((row) => row.mine).map((row) => row.thread_id)]);
     const prNames = prs.map((pr) => `#${pr.number}`).join(", ");
@@ -328,9 +485,11 @@ const answer = async (query: Query): Promise<Answer> => {
         const signals = [
           ...(row.linked ? [`links ${prNames}`] : []),
           ...(row.asked ? [`pending question names ${prNames} or ${branch}`] : []),
-          ...processText(row.thread_id),
+          ...(row.calls ? [`${row.calls} tool call${row.calls > 1 ? "s" : ""} in the worktree`] : []),
+          ...(row.thread_id ? processText(row.thread_id) : []),
         ];
-        return `${row.title} t3-thread://v1/${row.thread_id}: ${signals.join("; ")}; active ${ago(row.idle_seconds)} ago`;
+        const name = row.thread_id ? `${row.title} t3-thread://v1/${row.thread_id}` : row.title;
+        return `${name}: ${signals.join("; ")}; active ${ago(row.idle_seconds)} ago`;
       });
     const known = new Set(rows.map((row) => row.thread_id));
     for (const thread of new Set(processes.map((p) => p.thread))) {
@@ -379,28 +538,31 @@ const ask = async (socket: string, query: Query): Promise<Answer> => {
   return { code, stdout, stderr };
 };
 
-const args = process.argv.slice(2);
-try {
-  if (args[0] === "serve") {
-    const { values } = parseArgs({ args: args.slice(1), options: { socket: { type: "string" } } });
-    if (values.socket === undefined) throw new Error("serve needs --socket <path>");
-    serve(values.socket);
-  } else {
-    const query: Query = {
-      args,
-      cwd: process.cwd(),
-      thread: process.env.T3CODE_THREAD_ID ?? "",
-      pid: process.pid,
-      claudePid: Number(process.env.CLAUDE_PID) || 0,
-      pidNamespace: readlinkSync("/proc/self/ns/pid"),
-    };
-    const socket = process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, SOCKET) : null;
-    const { code, stdout, stderr } = socket && statSync(socket, { throwIfNoEntry: false }) ? await ask(socket, query) : await answer(query);
-    process.stdout.write(stdout);
-    process.stderr.write(stderr);
-    process.exitCode = code;
+// The tests import `work`.
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  try {
+    if (args[0] === "serve") {
+      const { values } = parseArgs({ args: args.slice(1), options: { socket: { type: "string" } } });
+      if (values.socket === undefined) throw new Error("serve needs --socket <path>");
+      serve(values.socket);
+    } else {
+      const query: Query = {
+        args,
+        cwd: process.cwd(),
+        thread: process.env.T3CODE_THREAD_ID ?? "",
+        pid: process.pid,
+        claudePid: Number(process.env.CLAUDE_PID) || 0,
+        pidNamespace: readlinkSync("/proc/self/ns/pid"),
+      };
+      const socket = process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, SOCKET) : null;
+      const { code, stdout, stderr } = socket && statSync(socket, { throwIfNoEntry: false }) ? await ask(socket, query) : await answer(query);
+      process.stdout.write(stdout);
+      process.stderr.write(stderr);
+      process.exitCode = code;
+    }
+  } catch (error) {
+    process.stderr.write(failure(error).stderr);
+    process.exitCode = 1;
   }
-} catch (error) {
-  process.stderr.write(failure(error).stderr);
-  process.exitCode = 1;
 }
