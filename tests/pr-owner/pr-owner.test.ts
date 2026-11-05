@@ -2,10 +2,10 @@
 // PR lookup and no real branch is involved. Reads the live telemetry database as the read-only reader user. The
 // socket tests also read the real platform repository and its PRs, without writing to either.
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { work } from "../../dot_local/bin/executable_pr-owner";
+import { owners, work } from "../../dot_local/bin/executable_pr-owner";
 
 const SOURCE = join(import.meta.dir, "../..");
 const HOOK = join(SOURCE, "dot_claude/hooks/executable_pr-owner.ts");
@@ -26,6 +26,9 @@ const delegated = join(root, "delegated");
 const terminal = join(root, "terminal");
 const inherited = join(root, "inherited");
 const boxed = join(root, "boxed");
+const codexed = join(root, "codexed");
+// Stand-ins named as the agents are: a Claude Code process, and a Codex process that runs a command and an MCP server.
+const agentBin = join(root, "bin");
 // The hook runs ~/.local/bin/pr-owner, so callers get a scratch HOME whose pr-owner is this source's.
 const home = join(root, "home");
 // Runtime dirs with no pr-owner socket, where the CLI computes for itself, and with this source's server.
@@ -45,7 +48,15 @@ beforeAll(() => {
   git("-C", free, "worktree", "add", "-q", "-b", "zz-terminal", terminal);
   git("-C", free, "worktree", "add", "-q", "-b", "zz-inherited", inherited);
   git("-C", free, "worktree", "add", "-q", "-b", "zz-boxed", boxed);
+  git("-C", free, "worktree", "add", "-q", "-b", "zz-codexed", codexed);
   git("-C", free, "remote", "add", "origin", join(root, "origin.git"));
+  mkdirSync(agentBin);
+  writeFileSync(join(agentBin, "claude"), "#!/bin/sh\nread -r _\n", { mode: 0o755 });
+  writeFileSync(
+    join(agentBin, "codex"),
+    '#!/bin/sh\n(cd "$1" && CODEX_THREAD_ID="$2" exec sleep 600) &\n(cd "$1" && exec sleep 600) &\nwait\n',
+    { mode: 0o755 },
+  );
   mkdirSync(join(home, ".local/bin"), { recursive: true });
   symlinkSync(PR_OWNER, join(home, ".local/bin/pr-owner"));
   mkdirSync(join(home, ".config/agent-telemetry"), { recursive: true });
@@ -74,6 +85,7 @@ const callerEnv = (options: { claudePid?: number; thread?: string; runtime?: str
   const env: Record<string, string | undefined> = { ...process.env, HOME: home, PATH, XDG_RUNTIME_DIR: options.runtime ?? unserved };
   delete env.CLAUDE_PID;
   delete env.T3CODE_THREAD_ID;
+  delete env.CODEX_THREAD_ID;
   if (options.claudePid) env.CLAUDE_PID = String(options.claudePid);
   if (options.thread) env.T3CODE_THREAD_ID = options.thread;
   return env;
@@ -330,7 +342,7 @@ test("drops a thread that links the PR once it has been idle 2 hours, for real p
   for (const { branch } of platformCheckouts()) {
     if (branch === undefined) continue;
     for (const line of prOwner([branch], PLATFORM, env).stdout.split("\n"))
-      if (line.includes(": links #")) expect(line, branch).toMatch(/; active (\d+m|[12]h) ago$/);
+      if (line.includes(": links #")) expect(line, branch).toMatch(/; (active (\d+m|[12]h) ago|live now)$/);
   }
 }, 180_000);
 
@@ -405,4 +417,66 @@ test("names the sessions that worked in a worktree, by recorded telemetry", asyn
   expect(await workingAt("2026-11-04T23:36:00Z", "vendor-create")).toEqual([HEAD_SURVEY, STACK_REBASE].sort());
   // A Codex command that ran git -C in a script it handed zsh -c.
   expect(await workingAt("2026-11-03T13:24:00Z", "scriptc-spike-runner")).toEqual([SCRIPTC_CODEX]);
+});
+
+// Threads in the telemetry of 2026-10-19 and 2026-11-05 (UTC): one that links #130, which Devin opened and snoozed on
+// 2026-11-05 at 07:02:43, and a Codex review, by its Codex thread and its T3 thread.
+const IAC = "mcp:0f2e393e-2023-4215-aa6c-cc9677a27c34";
+const CODEX_REVIEW = "01a1a110-133f-7fa3-a8cd-1b793e3f7ff0";
+const CODEX_REVIEW_THREAD =
+  "thread:delegated-task:command%3Amcp%3A04bd4e03-39d3-4cd1-8be3-31fae80fc873%3Adelegate-task%3Afcaa35e7-4980-4612-8e55-f1116eba23c5";
+
+// The owners of a platform PR at `instant`, by the telemetry, and by the processes running now.
+const ownersAt = async (instant: string, number: number, branch: string) => {
+  setSystemTime(Temporal.Instant.from(instant).epochMilliseconds);
+  try {
+    const url = `https://github.com/greenwayautomotive/platform/pull/${number}`;
+    return await owners({ prs: [{ number, url }], branch, worktree: null, session: "", caller: "", pid: process.pid, claudePid: 0 });
+  } finally {
+    setSystemTime();
+  }
+};
+
+const childrenOf = (pid: number) => readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim().split(" ").filter(Boolean);
+
+test("counts a linked thread's runs and tool calls, not a visit, by recorded telemetry", async () => {
+  // The thread's last run ended on 2026-10-19 at 22:04:45; the visit on 2026-11-05 moved only its updated_at.
+  expect((await ownersAt("2026-10-19T23:00:00Z", 130, "feat/ad-review")).find((line) => line.includes(IAC))).toEndWith(
+    `${IAC}: links #130; active 55m ago`,
+  );
+  expect((await ownersAt("2026-11-05T07:05:00Z", 130, "feat/ad-review")).join("\n")).not.toContain(IAC);
+});
+
+test("names a thread whose Claude Code runs and that links the PR, before the telemetry shows its run", async () => {
+  // The telemetry shows a run about 5 minutes after it starts: #276's thread started one at 07:01:14 on 2026-11-05,
+  // and the telemetry showed it at 07:04. Here the #130 thread starts its Claude Code 17 days after its last run.
+  const agent = Bun.spawn([join(agentBin, "claude")], { env: { ...process.env, T3CODE_THREAD_ID: IAC }, stdin: "pipe" });
+  try {
+    while (!readFileSync(`/proc/${agent.pid}/environ`, "utf8").includes(`T3CODE_THREAD_ID=${IAC}`)) await Bun.sleep(10);
+    expect((await ownersAt("2026-11-05T07:05:00Z", 130, "feat/ad-review")).find((line) => line.includes(IAC))).toEndWith(
+      `${IAC}: links #130; live now`,
+    );
+  } finally {
+    agent.stdin.end();
+    await agent.exited;
+  }
+});
+
+test("names the thread of a command Codex runs in the worktree, and leaves out Codex's own processes", async () => {
+  const codex = Bun.spawn([join(agentBin, "codex"), codexed, CODEX_REVIEW], { cwd: root, env: callerEnv() });
+  try {
+    // An exec shows the new name before the new environment.
+    const sleeping = () =>
+      childrenOf(codex.pid).filter(
+        (pid) => readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "sleep" && readFileSync(`/proc/${pid}/environ`, "utf8") !== "",
+      );
+    while (sleeping().length < 2) await Bun.sleep(10);
+    const command = sleeping().find((pid) => readFileSync(`/proc/${pid}/environ`, "utf8").includes(`CODEX_THREAD_ID=${CODEX_REVIEW}`));
+    expect(prOwner([codexed], free).stdout).toMatch(
+      new RegExp(`^[^\\n]+ t3-thread://v1/${RegExp.escape(CODEX_REVIEW_THREAD)}: process ${command} sleep; live now\\n$`),
+    );
+  } finally {
+    Bun.spawnSync(["pkill", "-P", String(codex.pid)]);
+    await codex.exited;
+  }
 });

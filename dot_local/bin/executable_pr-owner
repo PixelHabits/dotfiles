@@ -1,17 +1,21 @@
 #!/usr/bin/env -S bun --no-env-file --config=/dev/null
 // Prints who owns a branch's open PR right now, one line per owner, or nothing.
-// An owner is a T3 thread outside the caller's delegation tree that links the PR, is not settled or deleted and was
-// active in the last 2 hours; a thread with a pending question that names the PR or its branch; a Claude or Codex
-// session, other than the --session and outside the caller's delegation tree, whose tool calls in the last 30 minutes
-// worked in the branch's worktree: ran there, entered it with cd, git -C or bun --cwd, or edited a file in it; a path
-// that only appears in a call's text does not count; or a live process, outside the caller's own process tree and
+// An owner is a T3 thread outside the caller's delegation tree that links the PR, is not settled or deleted, and is
+// live or was active in the last 2 hours; a thread with a pending question that names the PR or its branch; a Claude or
+// Codex session, other than the --session and outside the caller's delegation tree, whose tool calls in the last 30
+// minutes worked in the branch's worktree: ran there, entered it with cd, git -C or bun --cwd, or edited a file in it; a
+// path that only appears in a call's text does not count; or a live process, outside the caller's own process tree and
 // delegation tree, whose working directory is in the branch's worktree; a terminal's shell counts only while a command
-// it started runs there. Work in a repository's main checkout does not count: T3 starts every thread that has no
-// worktree there. The caller's thread is the one in T3CODE_THREAD_ID or the one running the --session.
+// it started runs there, and Codex's own processes, such as its MCP servers, do not count. Work in a repository's main
+// checkout does not count: T3 starts every thread that has no worktree there. The caller's thread is the one in
+// T3CODE_THREAD_ID or the one running the --session.
+// A thread is active when one of its runs starts or ends or one of its tool calls finishes; opening, snoozing or
+// settling it moves only its updated_at. It is live while its agent runs on this host: the Claude Code process T3
+// starts for it, or a command Codex runs for it; or while one of its processes works in the worktree.
 // With --tip, the commit the caller read as the branch's tip, it also prints a line when the branch now points
 // elsewhere, and one for the newest move of the branch or its checkout's HEAD in the last 30 minutes, leaving out the
 // moves the post-merge sweep marks as its own.
-// T3 state comes from the telemetry database, which the miner refreshes every 5 minutes.
+// T3 state comes from the telemetry database, which the miner refreshes every 5 minutes; processes need no telemetry.
 // `pr-owner serve` answers the same queries over a Unix socket. While $XDG_RUNTIME_DIR/pr-owner.sock exists, the CLI
 // asks it and prints its answer unchanged, so the processes and git state are always the ones the server sees.
 import { createHash } from "node:crypto";
@@ -38,6 +42,11 @@ serve answers these queries on a Unix socket. While $XDG_RUNTIME_DIR/${SOCKET} e
 type PullRequest = { number: number; url: string };
 type Worktree = { path: string; branch: string | null };
 type Process = { pid: number; name: string; thread: string | null };
+// A process with the agent threads its environment names: T3CODE_THREAD_ID, the T3 thread whose Claude Code started
+// it, and CODEX_THREAD_ID, the Codex thread whose command it is.
+type Tagged = { pid: number; name: string; thread: string | null; codex: string | null };
+// Every live process's parent and name.
+type ProcessTable = Map<number, { parent: number; name: string }>;
 // A session with no T3 thread has an empty thread_id and its agent and id as its title.
 type ThreadRow = { thread_id: string; title: string; idle_seconds: number; mine: number; linked: number; asked: number; calls: number };
 // A recent tool call that may work in the worktree: its age in seconds, the directory it ran in, the workdir it gave
@@ -147,41 +156,69 @@ const SHELLS = new Set(
     .map((path) => basename(path)),
 );
 
-// Live processes whose working directory is in `worktree` (and not in a worktree nested inside it), minus the
-// caller's ancestors and the tree of the Claude Code process that runs the caller.
-const squatters = (worktree: string, all: Worktree[], caller: number, claude: number): Process[] => {
-  const parent = new Map<number, number>();
-  const inside: number[] = [];
-  const nested = all.map((w) => w.path).filter((path) => path !== worktree && path.startsWith(`${worktree}/`));
+// A process's name in its stat sits in parentheses and may hold any character.
+const processTable = (): ProcessTable => {
+  const table: ProcessTable = new Map();
   for (const pid of processIds()) {
     const stat = readProc(pid, "stat");
     if (!stat) continue;
-    parent.set(Number(pid), Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]));
-    const cwd = readLink(`/proc/${pid}/cwd`);
-    if (cwd === null) continue;
-    const within = (root: string) => cwd === root || cwd.startsWith(`${root}/`);
-    if (within(worktree) && !nested.some(within)) inside.push(Number(pid));
+    const end = stat.lastIndexOf(")");
+    table.set(Number(pid), { parent: Number(stat.slice(end + 2).split(" ")[1]), name: stat.slice(stat.indexOf("(") + 1, end) });
   }
+  return table;
+};
+
+// Chrome's helper processes clear their environment, so such a process takes its parent's threads.
+const tag = (table: ProcessTable, pid: number): Tagged => {
+  const environ = readProc(String(pid), "environ");
+  const name = table.get(pid)?.name ?? "";
+  if (environ === "" && pid > 1) return { ...tag(table, table.get(pid)?.parent ?? 0), pid, name };
+  const value = (key: string) => environ?.split("\0").find((e) => e.startsWith(`${key}=`))?.slice(key.length + 1) ?? null;
+  return { pid, name, thread: value("T3CODE_THREAD_ID"), codex: value("CODEX_THREAD_ID") };
+};
+
+// The process the nearest Codex above `pid` started, which `pid` is or descends from, or null outside Codex's tree.
+const codexChild = (table: ProcessTable, pid: number) => {
+  for (let child = pid, up = table.get(pid)?.parent ?? 0; up > 1; child = up, up = table.get(up)?.parent ?? 0)
+    if (table.get(up)?.name === "codex") return child;
+  return null;
+};
+
+// The agents running on this host: each Claude Code process, with its T3 thread, and each command a Codex process runs.
+// A process a command leaves behind, such as a container's, keeps CODEX_THREAD_ID after it leaves Codex's tree.
+const agents = (table: ProcessTable): Tagged[] =>
+  [...table].flatMap(([pid, { name }]) => {
+    if (name === "claude") return [tag(table, pid)].filter((p) => p.thread !== null);
+    return codexChild(table, pid) === null ? [] : [tag(table, pid)].filter((p) => p.codex !== null);
+  });
+
+// Live processes whose working directory is in `worktree` (and not in a worktree nested inside it), minus the
+// caller's ancestors and the tree of the Claude Code process that runs the caller.
+const squatters = (table: ProcessTable, worktree: string, all: Worktree[], caller: number, claude: number): Tagged[] => {
+  const nested = all.map((w) => w.path).filter((path) => path !== worktree && path.startsWith(`${worktree}/`));
+  const inside = [...table.keys()].filter((pid) => {
+    const cwd = readLink(`/proc/${pid}/cwd`);
+    const within = (root: string) => cwd === root || cwd?.startsWith(`${root}/`);
+    return within(worktree) && !nested.some(within);
+  });
   const ancestors = new Set<number>();
-  for (let pid = caller; pid > 0; pid = parent.get(pid) ?? 0) ancestors.add(pid);
-  const ownTree = (pid: number): boolean => pid === claude || (pid > 1 && ownTree(parent.get(pid) ?? 0));
-  // Chrome's helper processes clear their environment, so such a process takes its parent's thread.
-  const threadOf = (pid: number): string | null => {
-    const environ = readProc(String(pid), "environ");
-    if (environ === "" && pid > 1) return threadOf(parent.get(pid) ?? 0);
-    return environ?.split("\0").find((e) => e.startsWith("T3CODE_THREAD_ID="))?.slice(17) ?? null;
-  };
+  for (let pid = caller; pid > 0; pid = table.get(pid)?.parent ?? 0) ancestors.add(pid);
+  const ownTree = (pid: number): boolean => pid === claude || (pid > 1 && ownTree(table.get(pid)?.parent ?? 0));
   return inside
     .filter((pid) => !ancestors.has(pid) && !(claude && ownTree(pid)))
     .flatMap((pid) => {
-      const name = readProc(String(pid), "comm")?.trim();
       const environ = readProc(String(pid), "environ");
       const args = readProc(String(pid), "cmdline")?.split("\0").slice(1, -1);
-      if (name === undefined || environ === null || args === undefined) return [];
+      if (environ === null || args === undefined) return [];
+      const found = tag(table, pid);
       // A shell given only options, no script or -c command, waits at a terminal; it works through the commands it starts.
-      if (SHELLS.has(name) && args.every((arg) => arg.startsWith("-")) && !inside.some((other) => parent.get(other) === pid))
+      if (SHELLS.has(found.name) && args.every((arg) => arg.startsWith("-")) && !inside.some((other) => table.get(other)?.parent === pid))
         return [];
-      return [{ pid, name, thread: threadOf(pid) }];
+      // Codex puts CODEX_THREAD_ID on every command it runs; a process it started without it is its own, such as an MCP
+      // server it keeps while a thread stays loaded, and so is everything under that process.
+      const child = codexChild(table, pid);
+      if (child !== null && tag(table, child).codex === null) return [];
+      return [found];
     });
 };
 
@@ -197,6 +234,18 @@ const readerPassword = () =>
 // A thread is settled when T3 says so: its override, else its settledAt.
 const THREADS_SQL = `
 WITH RECURSIVE
+  fromUnixTimestamp64Milli({now:Int64}) AS until,
+  activity AS (
+    SELECT thread_id AS active_thread, max(at) AS active_at
+    FROM (
+      SELECT thread_id, parseDateTime64BestEffortOrNull(JSONExtractString(payload_json, 'startedAt'), 3, 'UTC') AS at FROM t3_runs FINAL
+      UNION ALL SELECT thread_id, completed_at FROM t3_runs FINAL
+      UNION ALL SELECT thread_id, updated_at FROM t3_turn_items FINAL
+        WHERE type IN ('command_execution', 'dynamic_tool', 'file_change', 'web_search')
+    )
+    WHERE at <= until
+    GROUP BY thread_id
+  ),
   pending AS (
     -- Codex's asynchronous questions prefix their tool call id with "async:".
     SELECT thread_id, replaceRegexpOne(JSONExtractString(payload_json, 'nativeRequestRef', 'nativeId'), '^async:', '') AS call_id
@@ -234,21 +283,27 @@ WITH RECURSIVE
 SELECT
   thread_id,
   title,
-  toUInt32(dateDiff('second', updated_at, now64(3))) AS idle_seconds,
+  toUInt32(dateDiff('second', active_at, until)) AS idle_seconds,
   thread_id IN (SELECT thread_id FROM tree) AS mine,
   arrayExists(p -> has(JSONExtract({urls:String}, 'Array(String)'), JSONExtractString(p, 'url')),
       JSONExtractArrayRaw(payload_json, 'pullRequests'))
     AND (JSONExtractString(payload_json, 'settledOverride') = 'active'
       OR (JSONExtractString(payload_json, 'settledOverride') = '' AND JSONExtractString(payload_json, 'settledAt') = ''))
     AND deleted_at IS NULL
-    AND updated_at > now64(3) - INTERVAL 2 HOUR AS linked,
+    AND (active_at > until - INTERVAL 2 HOUR OR has(JSONExtract({live:String}, 'Array(String)'), thread_id)) AS linked,
   thread_id IN (SELECT thread_id FROM questions) AS asked,
   thread_calls AS calls
-FROM t3_threads FINAL LEFT JOIN worked ON worked_thread = thread_id
+FROM t3_threads FINAL LEFT JOIN worked ON worked_thread = thread_id LEFT JOIN activity ON active_thread = thread_id
 WHERE linked OR asked OR calls > 0 OR has(JSONExtract({threads:String}, 'Array(String)'), thread_id)
 UNION ALL
 SELECT '', concat(agent, ' session ', session_id), idle_seconds, 0, 0, 0, calls
 FROM work WHERE session_id NOT IN (SELECT native_session_id FROM mapped)
+FORMAT JSONEachRow`;
+
+// The T3 threads of the Codex threads that processes name in CODEX_THREAD_ID.
+const CODEX_THREADS_SQL = `
+SELECT native_session_id AS codex, thread_id AS thread FROM t3_session_map
+WHERE has(JSONExtract({codex:String}, 'Array(String)'), native_session_id) AND thread_id IS NOT NULL
 FORMAT JSONEachRow`;
 
 // The tool calls of the 30 minutes before {now} that ran in {worktree}, or whose command, workdir or edited files name
@@ -437,6 +492,77 @@ const moved = (dir: string, worktree: string | null, branch: string | null, tip:
   return lines;
 };
 
+// One line per owner of `prs` other than the caller: `caller` is its T3 thread, `pid` its process and `claudePid` its
+// Claude Code's, as this host numbers them.
+export const owners = async (options: {
+  prs: PullRequest[];
+  branch: string | null;
+  worktree: string | null;
+  session: string;
+  caller: string;
+  pid: number;
+  claudePid: number;
+}): Promise<string[]> => {
+  const { prs, branch, session, caller } = options;
+  const watched = options.worktree && !mainCheckout(options.worktree) ? options.worktree : null;
+  const table = processTable();
+  const inside = watched ? squatters(table, watched, worktrees(watched), options.pid, options.claudePid) : [];
+  const running = agents(table);
+  const codex = [...new Set([...inside, ...running].flatMap((p) => (p.thread === null && p.codex !== null ? [p.codex] : [])))];
+  const codexThreads = new Map(
+    codex.length
+      ? (await select<{ codex: string; thread: string }>(CODEX_THREADS_SQL, { codex: JSON.stringify(codex) })).map((row) => [row.codex, row.thread])
+      : [],
+  );
+  const threadOf = (p: Tagged) => p.thread ?? codexThreads.get(p.codex ?? "") ?? null;
+  const processes: Process[] = inside.map((p) => ({ pid: p.pid, name: p.name, thread: threadOf(p) }));
+  const live = new Set([...processes.map((p) => p.thread), ...running.map(threadOf)].filter((thread) => thread !== null));
+  const numbers = prs.map((pr) => pr.number).join("|");
+  const branchWord = `(^|[^\\w./-])${RegExp.escape(branch ?? "")}([^\\w./-]|$)`;
+  const rows = await select<ThreadRow>(THREADS_SQL, {
+    now: String(Temporal.Now.instant().epochMilliseconds),
+    session,
+    thread: caller,
+    urls: JSON.stringify(prs.map((pr) => pr.url)),
+    pattern: numbers ? `(?i)(#|\\bPR\\s*#?|/pull/)(${numbers})\\b|${branchWord}` : "",
+    threads: JSON.stringify([...new Set(processes.flatMap((p) => p.thread ?? []))]),
+    live: JSON.stringify([...live]),
+    work: JSON.stringify(watched ? await work(watched, session) : []),
+  });
+  const mine = new Set([caller, ...rows.filter((row) => row.mine).map((row) => row.thread_id)]);
+  const prNames = prs.map((pr) => `#${pr.number}`).join(", ");
+  const processText = (thread: string | null) => {
+    const own = processes.filter((p) => p.thread === thread);
+    const shown = own.slice(0, PROCESSES_SHOWN).map((p) => `${p.pid} ${p.name}`);
+    if (own.length > PROCESSES_SHOWN) shown.push(`${own.length - PROCESSES_SHOWN} more`);
+    return own.length ? [`process${own.length > 1 ? "es" : ""} ${shown.join(", ")}`] : [];
+  };
+  // A live thread has no idle time; the others last acted idle_seconds ago. Owners as idle as each other go by name.
+  const lines = rows
+    .filter((row) => !row.mine)
+    .map((row) => {
+      const signals = [
+        ...(row.linked ? [`links ${prNames}`] : []),
+        ...(row.asked ? [`pending question names ${prNames} or ${branch}`] : []),
+        ...(row.calls ? [`${row.calls} tool call${row.calls > 1 ? "s" : ""} in the worktree`] : []),
+        ...(row.thread_id ? processText(row.thread_id) : []),
+      ];
+      const name = row.thread_id ? `${row.title} t3-thread://v1/${row.thread_id}` : row.title;
+      const isLive = live.has(row.thread_id);
+      const line = `${name}: ${signals.join("; ")}; ${isLive ? "live now" : `active ${ago(row.idle_seconds)} ago`}`;
+      return { idle: isLive ? -1 : row.idle_seconds, line };
+    })
+    .sort((a, b) => a.idle - b.idle || a.line.localeCompare(b.line))
+    .map(({ line }) => line);
+  const known = new Set(rows.map((row) => row.thread_id));
+  for (const thread of new Set(processes.map((p) => p.thread))) {
+    if (thread === null || mine.has(thread) || known.has(thread)) continue;
+    lines.push(`(thread not in telemetry yet) t3-thread://v1/${thread}: ${processText(thread)[0]}; live now`);
+  }
+  if (processes.some((p) => p.thread === null)) lines.push(`No T3 thread: ${processText(null)[0]}; live now`);
+  return lines;
+};
+
 const failure = (error: unknown): Answer => ({
   code: 1,
   stdout: "",
@@ -453,50 +579,16 @@ const answer = async (query: Query): Promise<Answer> => {
     if (values.help) return { code: 0, stdout: `${USAGE}\n`, stderr: "" };
     const { tip } = values;
     if (tip !== undefined && !/^[0-9a-f]{4,64}$/i.test(tip)) throw new Error(`--tip ${tip} is not a commit id`);
-    const caller = query.thread;
     const { dir, worktree, branch } = target(positionals[0] ?? query.cwd, query.cwd);
-    const prs = branch ? pullRequests(dir, branch) : [];
-    const watched = worktree && !mainCheckout(worktree) ? worktree : null;
-    const processes = watched
-      ? squatters(watched, worktrees(dir), hostPid(query.pid, query.pidNamespace), hostPid(query.claudePid, query.pidNamespace))
-      : [];
-    const numbers = prs.map((pr) => pr.number).join("|");
-    const branchWord = `(^|[^\\w./-])${RegExp.escape(branch ?? "")}([^\\w./-]|$)`;
-    const rows = await select<ThreadRow>(THREADS_SQL, {
+    const lines = await owners({
+      prs: branch ? pullRequests(dir, branch) : [],
+      branch,
+      worktree,
       session: values.session,
-      thread: caller,
-      urls: JSON.stringify(prs.map((pr) => pr.url)),
-      pattern: numbers ? `(?i)(#|\\bPR\\s*#?|/pull/)(${numbers})\\b|${branchWord}` : "",
-      threads: JSON.stringify([...new Set(processes.flatMap((p) => p.thread ?? []))]),
-      work: JSON.stringify(watched ? await work(watched, values.session) : []),
+      caller: query.thread,
+      pid: hostPid(query.pid, query.pidNamespace),
+      claudePid: hostPid(query.claudePid, query.pidNamespace),
     });
-    const mine = new Set([caller, ...rows.filter((row) => row.mine).map((row) => row.thread_id)]);
-    const prNames = prs.map((pr) => `#${pr.number}`).join(", ");
-    const processText = (thread: string | null) => {
-      const own = processes.filter((p) => p.thread === thread);
-      const shown = own.slice(0, PROCESSES_SHOWN).map((p) => `${p.pid} ${p.name}`);
-      if (own.length > PROCESSES_SHOWN) shown.push(`${own.length - PROCESSES_SHOWN} more`);
-      return own.length ? [`process${own.length > 1 ? "es" : ""} ${shown.join(", ")}`] : [];
-    };
-    const lines = rows
-      .filter((row) => !row.mine)
-      .sort((a, b) => a.idle_seconds - b.idle_seconds)
-      .map((row) => {
-        const signals = [
-          ...(row.linked ? [`links ${prNames}`] : []),
-          ...(row.asked ? [`pending question names ${prNames} or ${branch}`] : []),
-          ...(row.calls ? [`${row.calls} tool call${row.calls > 1 ? "s" : ""} in the worktree`] : []),
-          ...(row.thread_id ? processText(row.thread_id) : []),
-        ];
-        const name = row.thread_id ? `${row.title} t3-thread://v1/${row.thread_id}` : row.title;
-        return `${name}: ${signals.join("; ")}; active ${ago(row.idle_seconds)} ago`;
-      });
-    const known = new Set(rows.map((row) => row.thread_id));
-    for (const thread of new Set(processes.map((p) => p.thread))) {
-      if (thread === null || mine.has(thread) || known.has(thread)) continue;
-      lines.push(`(thread not in telemetry yet) t3-thread://v1/${thread}: ${processText(thread)[0]}; live now`);
-    }
-    if (processes.some((p) => p.thread === null)) lines.push(`No T3 thread: ${processText(null)[0]}; live now`);
     if (tip !== undefined) lines.push(...moved(dir, worktree, branch, tip));
     return { code: 0, stdout: lines.length ? `${lines.join("\n")}\n` : "", stderr: "" };
   } catch (error) {
@@ -538,7 +630,7 @@ const ask = async (socket: string, query: Query): Promise<Answer> => {
   return { code, stdout, stderr };
 };
 
-// The tests import `work`.
+// The tests import `work` and `owners`.
 if (import.meta.main) {
   const args = process.argv.slice(2);
   try {
