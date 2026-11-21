@@ -1,0 +1,9 @@
+[cpu]
+; Cores 0-7 and their SMT siblings 16-23 share the 96 MiB 3D V-Cache L3.
+pin_cores=0-7, 16-23
+{{- /*
+Popups each time a game starts or stops. Kept out of the rendered file: they pile up during testing.
+[custom]
+start=notify-send "GameMode started" "Game pinned to X3D cores"
+end=notify-send "GameMode ended" "System Restored"
+*/}}
