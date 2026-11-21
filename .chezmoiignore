@@ -101,6 +101,11 @@ workstation-bootstrap.md
 # .config/mangohud/
 # {{- end }}
 
+# GameMode pins games to this CPU's V-Cache cores.
+{{- if ne .hostname "ArchClient-PC" }}
+.config/gamemode.ini
+{{- end }}
+
 # ── Specific work server ────────────────────────────────────
 # {{- if ne .hostname "prod-1" }}
 # .config/zsh/zshrc.d/43-prod-monitoring.zsh
