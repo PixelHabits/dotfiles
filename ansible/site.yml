@@ -62,6 +62,7 @@
       - chafa
       - zip
       - wget
+      - tree-sitter-cli # nvim-treesitter builds parsers with it
 
     hardware_packages:
       Linux:
