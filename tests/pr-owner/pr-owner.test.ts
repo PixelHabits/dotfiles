@@ -1,11 +1,14 @@
 // Runs the PreToolUse hook as Claude Code does, against a scratch repository whose only remote is a local folder, so no
-// PR lookup and no real branch is involved. Reads the live telemetry database as the read-only reader user. The
-// socket tests also read the real platform repository and its PRs, without writing to either.
+// PR lookup and no real branch is involved. The tests of processes and git state ask a stand-in for ClickHouse that holds
+// no rows. The tests of telemetry read the shared database as its read-only user, with the env files fleet installs, and
+// replay rows that GAM-DEV001 and ArchClient-PC recorded, so they run on GAM-DEV001. The socket tests also read the real
+// platform repository and its PRs, without writing to either.
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { owners, work } from "../../dot_local/bin/executable_pr-owner";
+import { join, resolve } from "node:path";
+import { owners, select, work } from "../../dot_local/bin/executable_pr-owner";
+import { CREDENTIALS } from "./credentials";
 
 const SOURCE = join(import.meta.dir, "../..");
 const HOOK = join(SOURCE, "dot_claude/hooks/executable_pr-owner.ts");
@@ -18,6 +21,8 @@ const LAUNCHER = "zz-pr-owner-test-launcher";
 const PARENT = "4306cfb7-aebd-478f-aacc-d65cc084aa23";
 const CHILD = "thread:delegated-task:command%3Amcp%3Aeb9d7083-ae23-4e6d-9196-c24a81368f59%3Adelegate-task%3A31784294-cfc9-43f5-8444-011d92f0481b";
 const SIBLING = "thread:delegated-task:command%3Amcp%3Aeb9d7083-ae23-4e6d-9196-c24a81368f59%3Adelegate-task%3A1c237082-a035-46fd-aab3-3e0fc33fc713";
+// A real thread with a subagent whose native_session_id is empty in the telemetry database.
+const SESSIONLESS_PARENT = "eebc1c9a-1fe0-4c2f-a2dd-dbbb18bd8514";
 
 const root = mkdtempSync(join(tmpdir(), "pr-owner-test-"));
 const free = join(root, "free");
@@ -29,8 +34,11 @@ const boxed = join(root, "boxed");
 const codexed = join(root, "codexed");
 // Stand-ins named as the agents are: a Claude Code process, and a Codex process that runs a command and an MCP server.
 const agentBin = join(root, "bin");
-// The hook runs ~/.local/bin/pr-owner, so callers get a scratch HOME whose pr-owner is this source's.
+// The hook runs ~/.local/bin/pr-owner, so callers get a scratch HOME whose pr-owner is this source's: one that asks the
+// stand-in, one whose Access token the stand-in does not know, and one that asks the shared ClickHouse.
 const home = join(root, "home");
+const refused = join(root, "refused");
+const central = join(root, "central");
 // Runtime dirs with no pr-owner socket, where the CLI computes for itself, and with this source's server.
 const unserved = join(root, "unserved");
 const served = join(root, "served");
@@ -38,8 +46,11 @@ let squatter: Bun.Subprocess;
 let child: Bun.Subprocess;
 let main: Bun.Subprocess;
 let server: Bun.Subprocess;
+let clickhouse: Bun.Subprocess<"ignore", "pipe", "inherit">;
 
-beforeAll(() => {
+const envFile = (values: Record<string, string>) => Object.entries(values).map(([name, value]) => `${name}=${value}\n`).join("");
+
+beforeAll(async () => {
   const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
   git("init", "-q", "-b", "zz-free", free);
   git("-C", free, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "init");
@@ -57,10 +68,21 @@ beforeAll(() => {
     '#!/bin/sh\n(cd "$1" && CODEX_THREAD_ID="$2" exec sleep 600) &\n(cd "$1" && exec sleep 600) &\nwait\n',
     { mode: 0o755 },
   );
-  mkdirSync(join(home, ".local/bin"), { recursive: true });
-  symlinkSync(PR_OWNER, join(home, ".local/bin/pr-owner"));
-  mkdirSync(join(home, ".config/agent-telemetry"), { recursive: true });
-  symlinkSync(join(REAL_HOME, ".config/agent-telemetry/clickhouse-reader.env"), join(home, ".config/agent-telemetry/clickhouse-reader.env"));
+  clickhouse = Bun.spawn([process.execPath, join(import.meta.dir, "empty-clickhouse.ts")], { stdout: "pipe" });
+  const { value: address } = await clickhouse.stdout.getReader().read();
+  const url = new TextDecoder().decode(address).trim();
+  const { CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET, ...reader } = CREDENTIALS;
+  for (const dir of [home, refused, central]) {
+    mkdirSync(join(dir, ".local/bin"), { recursive: true });
+    symlinkSync(PR_OWNER, join(dir, ".local/bin/pr-owner"));
+    mkdirSync(join(dir, ".config/agent-telemetry"), { recursive: true });
+  }
+  for (const [dir, secret] of [[home, CF_ACCESS_CLIENT_SECRET], [refused, "zz-revoked-secret"]] as const) {
+    writeFileSync(join(dir, ".config/agent-telemetry/clickhouse-reader.env"), envFile({ CLICKHOUSE_URL: url, ...reader }));
+    writeFileSync(join(dir, ".config/agent-telemetry/cloudflare-access.env"), envFile({ CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET: secret }));
+  }
+  for (const file of ["clickhouse-reader.env", "cloudflare-access.env"])
+    symlinkSync(join(REAL_HOME, ".config/agent-telemetry", file), join(central, ".config/agent-telemetry", file));
   mkdirSync(unserved);
   mkdirSync(served);
   server = Bun.spawn([PR_OWNER, "serve", "--socket", join(served, "pr-owner.sock")], { stderr: "inherit" });
@@ -73,6 +95,7 @@ afterAll(async () => {
   squatter.kill();
   child.kill();
   main.kill();
+  clickhouse.kill();
   server.kill();
   await server.exited;
   rmSync(root, { recursive: true, force: true });
@@ -81,8 +104,8 @@ afterAll(async () => {
 // The caller's PATH, without ~/.local/bin, as in a sandbox that does not mount it.
 const PATH = process.env.PATH!.split(":").filter((dir) => dir !== join(REAL_HOME, ".local/bin")).join(":");
 
-const callerEnv = (options: { claudePid?: number; thread?: string; runtime?: string } = {}) => {
-  const env: Record<string, string | undefined> = { ...process.env, HOME: home, PATH, XDG_RUNTIME_DIR: options.runtime ?? unserved };
+const callerEnv = (options: { claudePid?: number; thread?: string; runtime?: string; home?: string } = {}) => {
+  const env: Record<string, string | undefined> = { ...process.env, HOME: options.home ?? home, PATH, XDG_RUNTIME_DIR: options.runtime ?? unserved };
   delete env.CLAUDE_PID;
   delete env.T3CODE_THREAD_ID;
   delete env.CODEX_THREAD_ID;
@@ -91,7 +114,7 @@ const callerEnv = (options: { claudePid?: number; thread?: string; runtime?: str
   return env;
 };
 
-const hook = (command: string, options: { cwd?: string; claudePid?: number; thread?: string } = {}) => {
+const hook = (command: string, options: { cwd?: string; claudePid?: number; thread?: string; home?: string } = {}) => {
   const cwd = options.cwd ?? owned;
   const input = { session_id: "zz-pr-owner-test-session", cwd, tool_name: "Bash", tool_input: { command } };
   const run = Bun.spawnSync([HOOK], { stdin: Buffer.from(JSON.stringify(input)), env: callerEnv(options), cwd });
@@ -116,22 +139,6 @@ const platformCheckouts = () =>
       const path = block.match(/^worktree (.+)$/m)?.[1];
       return path?.includes("/.worktrees/") ? [{ path, branch: block.match(/^branch refs\/heads\/(.+)$/m)?.[1] }] : [];
     });
-
-const clickhouse = async (sql: string): Promise<Record<string, string>[]> => {
-  const password =
-    process.env.CLICKHOUSE_READER_PASSWORD ??
-    readFileSync(join(REAL_HOME, ".config/agent-telemetry/clickhouse-reader.env"), "utf8")
-      .match(/^CLICKHOUSE_READER_PASSWORD=(.*)$/m)![1]!
-      .replace(/^(["'])(.*)\1$/, "$2");
-  const response = await fetch("http://127.0.0.1:8123/?database=otel", {
-    method: "POST",
-    headers: { "X-ClickHouse-User": "reader", "X-ClickHouse-Key": password },
-    body: `${sql} FORMAT JSONEachRow`,
-  });
-  const body = await response.text();
-  expect(response.ok, body).toBe(true);
-  return body.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-};
 
 test("asks before a commit in a worktree where another thread's process runs", () => {
   const output = hook("git commit -m test");
@@ -210,9 +217,22 @@ test("leaves out processes in the caller's own process tree", () => {
 });
 
 test("leaves out the threads in the caller's delegation tree", () => {
-  expect(hook("git commit -m test", { cwd: delegated })?.permissionDecisionReason).toContain(`t3-thread://v1/${CHILD}`);
-  expect(hook("git commit -m test", { cwd: delegated, thread: PARENT })).toBeNull();
-  expect(hook("git commit -m test", { cwd: delegated, thread: SIBLING })).toBeNull();
+  const options = { cwd: delegated, home: central };
+  expect(hook("git commit -m test", options)?.permissionDecisionReason).toContain(`t3-thread://v1/${CHILD}`);
+  expect(hook("git commit -m test", { ...options, thread: PARENT })).toBeNull();
+  expect(hook("git commit -m test", { ...options, thread: SIBLING })).toBeNull();
+});
+
+test("names a thread whose subagent has no native session when the caller gives no session", async () => {
+  const owner = Bun.spawn(["sleep", "600"], { cwd: inherited, env: { ...process.env, T3CODE_THREAD_ID: SESSIONLESS_PARENT } });
+  try {
+    expect(prOwner([inherited], free, callerEnv({ home: central })).stdout).toContain(
+      `t3-thread://v1/${SESSIONLESS_PARENT}: process ${owner.pid} sleep; live now`,
+    );
+  } finally {
+    owner.kill();
+    await owner.exited;
+  }
 });
 
 test("asks and says so when the check fails or cannot tell the checkout or branch", () => {
@@ -221,6 +241,12 @@ test("asks and says so when the check fails or cannot tell the checkout or branc
     expect(output?.permissionDecision, command).toBe("ask");
     expect(output.permissionDecisionReason, command).toContain("check failed");
   }
+});
+
+test("asks and says so when Cloudflare Access refuses its token", () => {
+  const output = hook("git commit -m test", { home: refused });
+  expect(output?.permissionDecision).toBe("ask");
+  expect(output.permissionDecisionReason).toEndWith("pr-owner: ClickHouse: Cloudflare answered 401");
 });
 
 test("prints usage for --help", () => {
@@ -292,35 +318,30 @@ const serving = async () => {
   while (!statSync(join(served, "pr-owner.sock"), { throwIfNoEntry: false })) await Bun.sleep(10);
 };
 
-test("answers through the socket as it does on its own, for real platform branches", async () => {
+test("answers through the socket as it does on its own", async () => {
   await serving();
-  const env = (runtime: string) => ({ ...process.env, XDG_RUNTIME_DIR: runtime });
+  const env = (runtime: string) => callerEnv({ home: REAL_HOME, runtime });
   const checkouts = platformCheckouts();
-  // Up to three branches someone owns now, one no one owns, a checkout path and a detached checkout.
-  const owned: string[][] = [];
-  let free: string[] | undefined;
-  for (const { branch } of checkouts) {
-    if (branch === undefined || (owned.length === 3 && free)) continue;
-    if (prOwner([branch], PLATFORM, env(unserved)).stdout) owned.length < 3 && owned.push([branch]);
-    else free ??= [branch];
-  }
   const branched = checkouts.find((checkout) => checkout.branch !== undefined)!;
   const detached = checkouts.find((checkout) => checkout.branch === undefined);
+  // A checkout that a thread in the telemetry owns, by its path and by its branch, then a real branch, whose PR gh looks
+  // up, its checkout and a detached one.
   const cases = [
-    ...owned,
-    ...(free ? [free] : []),
-    [branched.path, "--tip", "0000000"],
-    ...(detached ? [[detached.path, "--tip", "0000000"]] : []),
+    { args: [delegated], cwd: free, owner: CHILD },
+    { args: ["zz-delegated"], cwd: free, owner: CHILD },
+    { args: [branched.branch!], cwd: PLATFORM, owner: "" },
+    { args: [branched.path, "--tip", "0000000"], cwd: PLATFORM, owner: "" },
+    ...(detached ? [{ args: [detached.path, "--tip", "0000000"], cwd: PLATFORM, owner: "" }] : []),
   ];
-  for (const args of cases) {
-    const before = prOwner(args, PLATFORM, env(unserved));
-    const answer = prOwner(args, PLATFORM, env(served));
-    const after = prOwner(args, PLATFORM, env(unserved));
-    console.log(`pr-owner ${args.join(" ")}\n${answer.stdout}`);
+  for (const { args, cwd, owner } of cases) {
+    const before = prOwner(args, cwd, env(unserved));
+    const answer = prOwner(args, cwd, env(served));
+    const after = prOwner(args, cwd, env(unserved));
     expect([before, after], args.join(" ")).toContainEqual(answer);
+    expect(answer.exitCode, answer.stderr).toBe(0);
+    expect(answer.stdout, args.join(" ")).toContain(owner);
   }
-  expect(owned.length).toBeGreaterThan(0);
-}, 180_000);
+}, 60_000);
 
 test("leaves out the processes of a caller in a PID namespace of its own, as it does on its own", async () => {
   await serving();
@@ -337,36 +358,30 @@ test("leaves out the processes of a caller in a PID namespace of its own, as it 
   expect(caller(served, false).stdout).toMatch(/^No T3 thread: process \d+ sleep; live now\n$/);
 });
 
-test("drops a thread that links the PR once it has been idle 2 hours, for real platform branches", () => {
-  const env = { ...process.env, XDG_RUNTIME_DIR: unserved };
-  for (const { branch } of platformCheckouts()) {
-    if (branch === undefined) continue;
-    for (const line of prOwner([branch], PLATFORM, env).stdout.split("\n"))
-      if (line.includes(": links #")) expect(line, branch).toMatch(/; (active (\d+m|[12]h) ago|live now)$/);
-  }
-}, 180_000);
-
 test("names a session whose tool calls in the last 30 minutes ran in the worktree, unless it is the caller's", async () => {
   // Claude sessions by their newest tool call's working directory in the last 25 minutes, with their T3 thread.
-  const sessions = await clickhouse(`
-    SELECT r.session_id AS session, JSONExtractString(r.record, 'cwd') AS cwd, ifNull(any(m.thread_id), '') AS thread
+  const sessions = await select<{ session: string; cwd: string; thread: string }>(
+    `SELECT r.session_id AS session, JSONExtractString(r.record, 'cwd') AS cwd, ifNull(any(m.thread_id), '') AS thread
     FROM claude_records AS r LEFT JOIN t3_session_map AS m ON m.native_session_id = r.session_id
-    WHERE r.ts > now64(3) - INTERVAL 25 MINUTE AND r.type = 'assistant' AND position(r.record, '"type":"tool_use"') > 0
-    GROUP BY session, cwd ORDER BY max(r.ts) DESC`);
+    WHERE r.host = {host:String} AND r.ts > now64(3) - INTERVAL 25 MINUTE AND r.type = 'assistant' AND position(r.record, '"type":"tool_use"') > 0
+    GROUP BY session, cwd ORDER BY max(r.ts) DESC FORMAT JSONEachRow`,
+    {},
+  );
   const worked = sessions.find(({ cwd }) => {
-    const dirs = Bun.spawnSync(["git", "-C", cwd!, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]);
+    const dirs = Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]);
     const [gitDir, commonDir] = dirs.stdout.toString().trim().split("\n");
     return dirs.exitCode === 0 && gitDir !== commonDir;
   });
   expect(worked, "a Claude session that ran a tool in a linked worktree in the last 25 minutes").toBeDefined();
   const { session, cwd, thread } = worked!;
   const owner = thread ? `t3-thread://v1/${thread}` : `session ${session}`;
-  const lines = prOwner([cwd!], cwd!).stdout.split("\n");
+  const env = callerEnv({ home: central });
+  const lines = prOwner([cwd], cwd, env).stdout.split("\n");
   expect(lines.find((line) => line.includes(owner))).toMatch(/[:;] \d+ tool calls? in the worktree;/);
-  expect(prOwner([cwd!, "--session", session!], cwd!).stdout).not.toContain(owner);
+  expect(prOwner([cwd, "--session", session], cwd, env).stdout).not.toContain(owner);
 });
 
-// Sessions in the telemetry of 2026-11-04 and 2026-11-05 (UTC).
+// Sessions in the telemetry of 2026-11-04, 2026-11-05 and 2026-12-18 (UTC).
 const DEVELOPMENT = "ddc7d2e0-e3d2-45a7-a2b9-125b47908bc3";
 const VENDOR_CREATE_WORK = "5f82d327-ddaf-4be9-9927-d30a81b05600";
 const VENDOR_CREATE_REVIEW = "104fc7d8-a81c-4c0e-af67-7d8961879e4f";
@@ -377,13 +392,15 @@ const STORES_WORK = "24b06bb6-dd8f-4762-85c8-7f69d8d21926";
 const STORE_LOGOS = "06c14d5c-258f-4221-97a8-3b4f17ba9182";
 const STACK_REBASE = "541a7f4e-8bd4-446c-9b02-148907ddd8c8";
 const HEAD_SURVEY = "0b6c0f68-edb4-42ce-8eba-3069e6cb8695";
+const T3CODE_WORK = "2b5b7652-d5b7-4739-a76c-38ba7567f45f";
 const SCRIPTC_CODEX = "01a1a192-8d08-7ec2-a949-e841fb03455b";
 
-// The sessions whose tool calls worked in a platform worktree in the 30 minutes before `instant`, by the telemetry.
+// The sessions whose tool calls worked in a worktree in the 30 minutes before `instant`, by the telemetry. `checkout` is
+// its path, or its name in the platform repository.
 const workingAt = async (instant: string, checkout: string) => {
   setSystemTime(Temporal.Instant.from(instant).epochMilliseconds);
   try {
-    return (await work(join(PLATFORM, ".worktrees", checkout), "")).map(({ session_id }) => session_id).sort();
+    return (await work(resolve(PLATFORM, ".worktrees", checkout), "")).map(({ session_id }) => session_id).sort();
   } finally {
     setSystemTime();
   }
@@ -419,6 +436,12 @@ test("names the sessions that worked in a worktree, by recorded telemetry", asyn
   expect(await workingAt("2026-11-03T13:24:00Z", "scriptc-spike-runner")).toEqual([SCRIPTC_CODEX]);
 });
 
+test("leaves out another machine's sessions in a worktree at the same path, by recorded telemetry", async () => {
+  // From 21:00 to 21:30 a session on ArchClient-PC made 8 tool calls in its worktree at this path, and one on GAM-DEV001
+  // worked in its own.
+  expect(await workingAt("2026-12-18T21:30:00Z", join(REAL_HOME, "Developer/t3code/dev"))).toEqual([T3CODE_WORK]);
+});
+
 // Threads in the telemetry of 2026-10-19 and 2026-11-05 (UTC): one that links #130, which Devin opened and snoozed on
 // 2026-11-05 at 07:02:43, and a Codex review, by its Codex thread and its T3 thread.
 const IAC = "mcp:0f2e393e-2023-4215-aa6c-cc9677a27c34";
@@ -426,11 +449,11 @@ const CODEX_REVIEW = "01a1a110-133f-7fa3-a8cd-1b793e3f7ff0";
 const CODEX_REVIEW_THREAD =
   "thread:delegated-task:command%3Amcp%3A04bd4e03-39d3-4cd1-8be3-31fae80fc873%3Adelegate-task%3Afcaa35e7-4980-4612-8e55-f1116eba23c5";
 
-// The owners of a platform PR at `instant`, by the telemetry, and by the processes running now.
-const ownersAt = async (instant: string, number: number, branch: string) => {
+// The owners of a PR at `instant`, by the telemetry, and by the processes running now.
+const ownersAt = async (instant: string, number: number, branch: string, repository = "greenwayautomotive/platform") => {
   setSystemTime(Temporal.Instant.from(instant).epochMilliseconds);
   try {
-    const url = `https://github.com/greenwayautomotive/platform/pull/${number}`;
+    const url = `https://github.com/${repository}/pull/${number}`;
     return await owners({ prs: [{ number, url }], branch, worktree: null, session: "", caller: "", pid: process.pid, claudePid: 0 });
   } finally {
     setSystemTime();
@@ -445,6 +468,37 @@ test("counts a linked thread's runs and tool calls, not a visit, by recorded tel
     `${IAC}: links #130; active 55m ago`,
   );
   expect((await ownersAt("2026-11-05T07:05:00Z", 130, "feat/ad-review")).join("\n")).not.toContain(IAC);
+});
+
+test("drops a thread that links the PR once it has been idle 2 hours, by recorded telemetry", async () => {
+  // The thread's last run ended on 2026-10-19 at 22:04:45.
+  expect((await ownersAt("2026-10-20T00:04:00Z", 130, "feat/ad-review")).join("\n")).toContain(IAC);
+  expect((await ownersAt("2026-10-20T00:05:00Z", 130, "feat/ad-review")).join("\n")).not.toContain(IAC);
+});
+
+test("names a thread on another machine that links the PR, and its machine, by recorded telemetry", async () => {
+  // The other machines' unsettled threads that link a PR, by the end of their last run.
+  const threads = await select<{ host: string; environment: string; thread: string; url: string; ended: string }>(
+    `SELECT t.host AS host, t.environment_id AS environment, t.thread_id AS thread, any(t.url) AS url,
+      formatDateTime(max(r.completed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS ended
+    FROM (
+      SELECT host, environment_id, thread_id, JSONExtractString(arrayJoin(JSONExtractArrayRaw(payload_json, 'pullRequests')), 'url') AS url
+      FROM t3_threads FINAL
+      WHERE host != {host:String} AND deleted_at IS NULL AND JSONExtractString(payload_json, 'settledOverride') = ''
+        AND JSONExtractString(payload_json, 'settledAt') = ''
+    ) AS t INNER JOIN t3_runs AS r ON r.environment_id = t.environment_id AND r.thread_id = t.thread_id
+    WHERE r.completed_at IS NOT NULL
+    GROUP BY host, environment, thread ORDER BY ended DESC FORMAT JSONEachRow`,
+    {},
+  );
+  expect(threads.length, "an unsettled thread on another machine that links a PR").toBeGreaterThan(0);
+  const { host, environment, thread, url, ended } = threads[0]!;
+  const [, repository, number] = url.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/)!;
+  const instant = Temporal.Instant.from(ended).add({ minutes: 10 }).toString();
+  const lines = await ownersAt(instant, Number(number), "zz-no-such-branch", repository);
+  expect(lines.find((line) => line.includes(thread))).toMatch(
+    new RegExp(` t3-thread://v2/${RegExp.escape(`${environment}/${thread}`)} on ${RegExp.escape(host)}: links #${number}; active \\d+m ago$`),
+  );
 });
 
 test("names a thread whose Claude Code runs and that links the PR, before the telemetry shows its run", async () => {
@@ -472,7 +526,7 @@ test("names the thread of a command Codex runs in the worktree, and leaves out C
       );
     while (sleeping().length < 2) await Bun.sleep(10);
     const command = sleeping().find((pid) => readFileSync(`/proc/${pid}/environ`, "utf8").includes(`CODEX_THREAD_ID=${CODEX_REVIEW}`));
-    expect(prOwner([codexed], free).stdout).toMatch(
+    expect(prOwner([codexed], free, callerEnv({ home: central })).stdout).toMatch(
       new RegExp(`^[^\\n]+ t3-thread://v1/${RegExp.escape(CODEX_REVIEW_THREAD)}: process ${command} sleep; live now\\n$`),
     );
   } finally {

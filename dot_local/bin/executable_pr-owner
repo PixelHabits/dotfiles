@@ -15,16 +15,20 @@
 // With --tip, the commit the caller read as the branch's tip, it also prints a line when the branch now points
 // elsewhere, and one for the newest move of the branch or its checkout's HEAD in the last 30 minutes, leaving out the
 // moves the post-merge sweep marks as its own.
-// T3 state comes from the telemetry database, which the miner refreshes every 5 minutes; processes need no telemetry.
+// T3 state comes from the shared telemetry database, which each machine's miner refreshes every 5 minutes; processes
+// need no telemetry. A PR is the same on every machine, so a thread on another machine that links it, or asks about it,
+// owns it too. A path is not: only this machine's sessions and processes work in this machine's worktree.
 // `pr-owner serve` answers the same queries over a Unix socket. While $XDG_RUNTIME_DIR/pr-owner.sock exists, the CLI
 // asks it and prints its answer unchanged, so the processes and git state are always the ones the server sees.
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { parseArgs, parseEnv } from "node:util";
 
-const CLICKHOUSE = "http://127.0.0.1:8123/?database=otel";
-const READER = "reader";
+const DATABASE = "otel";
+// This machine, as the `host` of its telemetry rows names it.
+const HOST = hostname();
 const PR_CACHE_MS = 5 * 60_000;
 const PROCESSES_SHOWN = 6;
 const MOVE_WINDOW_S = 30 * 60;
@@ -47,8 +51,18 @@ type Process = { pid: number; name: string; thread: string | null };
 type Tagged = { pid: number; name: string; thread: string | null; codex: string | null };
 // Every live process's parent and name.
 type ProcessTable = Map<number, { parent: number; name: string }>;
-// A session with no T3 thread has an empty thread_id and its agent and id as its title.
-type ThreadRow = { thread_id: string; title: string; idle_seconds: number; mine: number; linked: number; asked: number; calls: number };
+// A T3 thread on any machine. A session with no T3 thread has an empty thread_id and its agent and id as its title.
+type ThreadRow = {
+  host: string;
+  environment_id: string;
+  thread_id: string;
+  title: string;
+  idle_seconds: number;
+  mine: number;
+  linked: number;
+  asked: number;
+  calls: number;
+};
 // A recent tool call that may work in the worktree: its age in seconds, the directory it ran in, the workdir it gave
 // relative to that, its shell command, and the files it edits.
 type Call = { agent: string; session_id: string; id: string; age: number; cwd: string; workdir: string; command: string; files: string[] };
@@ -222,93 +236,113 @@ const squatters = (table: ProcessTable, worktree: string, all: Worktree[], calle
     });
 };
 
-const readerPassword = () =>
-  process.env.CLICKHOUSE_READER_PASSWORD ??
-  readFileSync(join(HOME, ".config/agent-telemetry/clickhouse-reader.env"), "utf8")
-    .match(/^CLICKHOUSE_READER_PASSWORD=(.*)$/m)?.[1]
-    ?.replace(/^(["'])(.*)\1$/, "$2") ??
-  (() => {
-    throw new Error("no CLICKHOUSE_READER_PASSWORD in ~/.config/agent-telemetry/clickhouse-reader.env");
-  })();
+// The settings in one of the files that fleet installs for the telemetry programs. Reading them for each query lets a
+// running server use a new password.
+const settings = (file: string) => {
+  const values = parseEnv(readFileSync(join(HOME, ".config/agent-telemetry", file), "utf8"));
+  return (name: string) => {
+    const value = values[name];
+    if (!value) throw new Error(`no ${name} in ~/.config/agent-telemetry/${file}`);
+    return value;
+  };
+};
+
+// Every statement can use {host:String}, this machine. T3's ids are unique only within one environment, a T3
+// installation, so T3 tables join on environment_id too.
 
 // A thread is settled when T3 says so: its override, else its settledAt.
 const THREADS_SQL = `
 WITH RECURSIVE
   fromUnixTimestamp64Milli({now:Int64}) AS until,
   activity AS (
-    SELECT thread_id AS active_thread, max(at) AS active_at
+    SELECT environment_id, thread_id, max(at) AS active_at
     FROM (
-      SELECT thread_id, parseDateTime64BestEffortOrNull(JSONExtractString(payload_json, 'startedAt'), 3, 'UTC') AS at FROM t3_runs FINAL
-      UNION ALL SELECT thread_id, completed_at FROM t3_runs FINAL
-      UNION ALL SELECT thread_id, updated_at FROM t3_turn_items FINAL
+      SELECT environment_id, thread_id, parseDateTime64BestEffortOrNull(JSONExtractString(payload_json, 'startedAt'), 3, 'UTC') AS at
+        FROM t3_runs FINAL
+      UNION ALL SELECT environment_id, thread_id, completed_at FROM t3_runs FINAL
+      UNION ALL SELECT environment_id, thread_id, updated_at FROM t3_turn_items FINAL
         WHERE type IN ('command_execution', 'dynamic_tool', 'file_change', 'web_search')
     )
     WHERE at <= until
-    GROUP BY thread_id
+    GROUP BY environment_id, thread_id
   ),
   pending AS (
     -- Codex's asynchronous questions prefix their tool call id with "async:".
-    SELECT thread_id, replaceRegexpOne(JSONExtractString(payload_json, 'nativeRequestRef', 'nativeId'), '^async:', '') AS call_id
+    SELECT environment_id, thread_id, replaceRegexpOne(JSONExtractString(payload_json, 'nativeRequestRef', 'nativeId'), '^async:', '') AS call_id
     FROM t3_runtime_requests FINAL WHERE status = 'pending'
   ),
   questions AS (
-    SELECT p.thread_id FROM pending AS p INNER JOIN tool_calls AS c ON c.call_id = p.call_id
-    WHERE c.session_id IN (SELECT native_session_id FROM t3_session_map WHERE thread_id IN (SELECT thread_id FROM pending))
+    SELECT p.environment_id AS environment_id, p.thread_id AS thread_id FROM pending AS p INNER JOIN tool_calls AS c ON c.call_id = p.call_id
+    WHERE c.session_id IN (
+        SELECT native_session_id FROM t3_session_map WHERE (environment_id, thread_id) IN (SELECT environment_id, thread_id FROM pending)
+      )
       AND notEmpty({pattern:String}) AND match(c.input, {pattern:String})
   ),
   -- Delegated tasks act for the thread that delegated them; a fork is a conversation of its own.
-  delegations AS (SELECT thread_id, parent_thread_id FROM t3_thread_lineage WHERE relationship = 'subagent'),
+  delegations AS (SELECT environment_id, thread_id, parent_thread_id FROM t3_thread_lineage WHERE relationship = 'subagent'),
+  -- This machine's sessions, each with its T3 thread. A thread without a session has an empty native_session_id, which
+  -- a caller that gives no session would match.
+  mapped AS (
+    SELECT native_session_id, environment_id, thread_id FROM t3_session_map
+    WHERE host = {host:String} AND thread_id IS NOT NULL AND native_session_id != ''
+  ),
   callers AS (
-    SELECT thread_id FROM t3_session_map WHERE native_session_id = {session:String} AND notEmpty({session:String})
-    UNION ALL SELECT {thread:String} AS thread_id WHERE notEmpty({thread:String})
+    SELECT environment_id, thread_id FROM mapped WHERE native_session_id = {session:String}
+    UNION ALL SELECT environment_id, thread_id FROM t3_threads FINAL WHERE host = {host:String} AND thread_id = {thread:String}
   ),
   -- A recursive CTE's first SELECT is its only starting set.
   ancestors AS (
-    SELECT thread_id FROM callers
-    UNION ALL SELECT d.parent_thread_id FROM delegations AS d INNER JOIN ancestors AS a ON d.thread_id = a.thread_id
+    SELECT environment_id, thread_id FROM callers
+    UNION ALL SELECT d.environment_id, d.parent_thread_id FROM delegations AS d
+      INNER JOIN ancestors AS a ON d.environment_id = a.environment_id AND d.thread_id = a.thread_id
   ),
   tree AS (
-    SELECT thread_id FROM ancestors
-    UNION ALL SELECT d.thread_id FROM delegations AS d INNER JOIN tree AS t ON d.parent_thread_id = t.thread_id
+    SELECT environment_id, thread_id FROM ancestors
+    UNION ALL SELECT d.environment_id, d.thread_id FROM delegations AS d
+      INNER JOIN tree AS t ON d.environment_id = t.environment_id AND d.parent_thread_id = t.thread_id
   ),
   work AS (
     SELECT w.agent AS agent, w.session_id AS session_id, w.calls AS calls, w.idle_seconds AS idle_seconds
     FROM (SELECT arrayJoin(JSONExtract({work:String}, 'Array(Tuple(agent String, session_id String, calls UInt32, idle_seconds UInt32))')) AS w)
   ),
-  mapped AS (SELECT native_session_id, thread_id AS worked_thread FROM t3_session_map WHERE thread_id IS NOT NULL),
   worked AS (
-    SELECT worked_thread, toUInt32(sum(w.calls)) AS thread_calls
-    FROM work AS w INNER JOIN mapped AS m ON m.native_session_id = w.session_id GROUP BY worked_thread
+    SELECT m.environment_id AS environment_id, m.thread_id AS thread_id, toUInt32(sum(w.calls)) AS thread_calls
+    FROM work AS w INNER JOIN mapped AS m ON m.native_session_id = w.session_id GROUP BY environment_id, thread_id
   )
 SELECT
-  thread_id,
-  title,
-  toUInt32(dateDiff('second', active_at, until)) AS idle_seconds,
-  thread_id IN (SELECT thread_id FROM tree) AS mine,
+  t.host AS host,
+  t.environment_id AS environment_id,
+  t.thread_id AS thread_id,
+  t.title AS title,
+  toUInt32(dateDiff('second', a.active_at, until)) AS idle_seconds,
+  (t.environment_id, t.thread_id) IN (SELECT environment_id, thread_id FROM tree) AS mine,
   arrayExists(p -> has(JSONExtract({urls:String}, 'Array(String)'), JSONExtractString(p, 'url')),
-      JSONExtractArrayRaw(payload_json, 'pullRequests'))
-    AND (JSONExtractString(payload_json, 'settledOverride') = 'active'
-      OR (JSONExtractString(payload_json, 'settledOverride') = '' AND JSONExtractString(payload_json, 'settledAt') = ''))
-    AND deleted_at IS NULL
-    AND (active_at > until - INTERVAL 2 HOUR OR has(JSONExtract({live:String}, 'Array(String)'), thread_id)) AS linked,
-  thread_id IN (SELECT thread_id FROM questions) AS asked,
-  thread_calls AS calls
-FROM t3_threads FINAL LEFT JOIN worked ON worked_thread = thread_id LEFT JOIN activity ON active_thread = thread_id
-WHERE linked OR asked OR calls > 0 OR has(JSONExtract({threads:String}, 'Array(String)'), thread_id)
+      JSONExtractArrayRaw(t.payload_json, 'pullRequests'))
+    AND (JSONExtractString(t.payload_json, 'settledOverride') = 'active'
+      OR (JSONExtractString(t.payload_json, 'settledOverride') = '' AND JSONExtractString(t.payload_json, 'settledAt') = ''))
+    AND t.deleted_at IS NULL
+    AND (a.active_at > until - INTERVAL 2 HOUR
+      OR (t.host = {host:String} AND has(JSONExtract({live:String}, 'Array(String)'), t.thread_id))) AS linked,
+  (t.environment_id, t.thread_id) IN (SELECT environment_id, thread_id FROM questions) AS asked,
+  w.thread_calls AS calls
+FROM t3_threads AS t FINAL
+  LEFT JOIN worked AS w ON w.environment_id = t.environment_id AND w.thread_id = t.thread_id
+  LEFT JOIN activity AS a ON a.environment_id = t.environment_id AND a.thread_id = t.thread_id
+WHERE linked OR asked OR calls > 0 OR (t.host = {host:String} AND has(JSONExtract({threads:String}, 'Array(String)'), t.thread_id))
 UNION ALL
-SELECT '', concat(agent, ' session ', session_id), idle_seconds, 0, 0, 0, calls
+SELECT {host:String}, '', '', concat(agent, ' session ', session_id), idle_seconds, 0, 0, 0, calls
 FROM work WHERE session_id NOT IN (SELECT native_session_id FROM mapped)
 FORMAT JSONEachRow`;
 
-// The T3 threads of the Codex threads that processes name in CODEX_THREAD_ID.
+// The T3 threads of the Codex threads that this machine's processes name in CODEX_THREAD_ID.
 const CODEX_THREADS_SQL = `
 SELECT native_session_id AS codex, thread_id AS thread FROM t3_session_map
-WHERE has(JSONExtract({codex:String}, 'Array(String)'), native_session_id) AND thread_id IS NOT NULL
+WHERE host = {host:String} AND has(JSONExtract({codex:String}, 'Array(String)'), native_session_id) AND thread_id IS NOT NULL
 FORMAT JSONEachRow`;
 
-// The tool calls of the 30 minutes before {now} that ran in {worktree}, or whose command, workdir or edited files name
-// its folder. The tool_calls view groups every call before it filters, about 20 s, so Claude's calls come from the
-// records, without FINAL (about 5 s; the call id drops a repeated version). A Claude record carries its working
+// This machine's tool calls of the 30 minutes before {now} that ran in {worktree}, or whose command, workdir or edited
+// files name its folder. The tool_calls view groups every call before it filters, about 20 s, so Claude's calls come
+// from the records, without FINAL (about 5 s; the call id drops a repeated version). A Claude record carries its working
 // directory; a fork's copies of its parent's records keep the parent's times. Codex's OpenTelemetry events hold each
 // command and patch with the arguments it ran with, those a code-mode script computes included; without a workdir it
 // runs in its conversation's newest turn's directory.
@@ -320,13 +354,13 @@ WITH
     SELECT LogAttributes['conversation.id'] AS session_id, LogAttributes['call_id'] AS id, Timestamp AS ts,
       LogAttributes['tool_name'] AS tool, LogAttributes['arguments'] AS arguments
     FROM otel_logs
-    WHERE Timestamp > since AND Timestamp <= until AND LogAttributes['event.name'] = 'codex.tool_result'
+    WHERE host = {host:String} AND Timestamp > since AND Timestamp <= until AND LogAttributes['event.name'] = 'codex.tool_result'
       AND tool IN ('exec_command', 'apply_patch')
   ),
   turns AS (
     SELECT conversation_id AS session_id, argMax(JSONExtractString(record, 'payload', 'cwd'), ts) AS cwd
     FROM codex_rollout_records
-    WHERE type = 'turn_context' AND ts <= until AND conversation_id IN (SELECT session_id FROM codex)
+    WHERE host = {host:String} AND type = 'turn_context' AND ts <= until AND conversation_id IN (SELECT session_id FROM codex)
     GROUP BY conversation_id
   ),
   calls AS (
@@ -335,7 +369,7 @@ WITH
       if(match(tool, '(^|_)Bash$'), JSONExtractString(block, 'input', 'command'), '') AS command,
       if(match(tool, '(^|_)(Edit|Write)$'), [JSONExtractString(block, 'input', 'file_path')], []) AS files
     FROM claude_records ARRAY JOIN JSONExtractArrayRaw(record, 'message', 'content') AS block
-    WHERE ts > since AND ts <= until AND type = 'assistant' AND NOT JSONHas(record, 'forkedFrom')
+    WHERE host = {host:String} AND ts > since AND ts <= until AND type = 'assistant' AND NOT JSONHas(record, 'forkedFrom')
       AND JSONExtractString(block, 'type') = 'tool_use'
     UNION ALL
     SELECT 'Codex', c.session_id, c.id, c.ts, t.cwd, JSONExtractString(c.arguments, 'workdir'), c.tool,
@@ -350,18 +384,32 @@ WHERE session_id != {session:String} AND notEmpty(cwd)
     OR position(concat(workdir, ' ', command, ' ', arrayStringConcat(files, ' ')), {name:String}) > 0)
 FORMAT JSONEachRow`;
 
-const select = async <Row,>(sql: string, params: Record<string, string>): Promise<Row[]> => {
-  const url = new URL(CLICKHOUSE);
+export const select = async <Row,>(sql: string, params: Record<string, string>): Promise<Row[]> => {
+  const reader = settings("clickhouse-reader.env");
+  const access = settings("cloudflare-access.env");
+  const url = new URL(reader("CLICKHOUSE_URL"));
+  url.searchParams.set("database", DATABASE);
   // ClickHouse reads parameter values in its escaped text format, so a backslash would start an escape sequence.
   const escaped = (value: string) => value.replace(/[\\\t\n\r']/g, (c) => ({ "\t": "\\t", "\n": "\\n", "\r": "\\r" })[c] ?? `\\${c}`);
-  for (const [name, value] of Object.entries(params)) url.searchParams.set(`param_${name}`, escaped(value));
+  for (const [name, value] of Object.entries({ host: HOST, ...params })) url.searchParams.set(`param_${name}`, escaped(value));
   const response = await fetch(url, {
     method: "POST",
-    headers: { "X-ClickHouse-User": READER, "X-ClickHouse-Key": readerPassword() },
+    headers: {
+      "X-ClickHouse-User": reader("CLICKHOUSE_READER_USER"),
+      "X-ClickHouse-Key": reader("CLICKHOUSE_READER_PASSWORD"),
+      "CF-Access-Client-Id": access("CF_ACCESS_CLIENT_ID"),
+      "CF-Access-Client-Secret": access("CF_ACCESS_CLIENT_SECRET"),
+    },
     body: sql,
   });
   const body = await response.text();
-  if (!response.ok) throw new Error(`ClickHouse ${response.status}: ${body.split("\n")[0]}`);
+  // Cloudflare, which stands in front of ClickHouse, sends its own errors as a page of HTML.
+  if (!response.ok)
+    throw new Error(
+      response.headers.has("X-ClickHouse-Exception-Code")
+        ? `ClickHouse ${response.status}: ${body.split("\n")[0]}`
+        : `ClickHouse: Cloudflare answered ${response.status}`,
+    );
   return body === "" ? [] : body.trim().split("\n").map((line) => JSON.parse(line));
 };
 
@@ -547,7 +595,10 @@ export const owners = async (options: {
         ...(row.calls ? [`${row.calls} tool call${row.calls > 1 ? "s" : ""} in the worktree`] : []),
         ...(row.thread_id ? processText(row.thread_id) : []),
       ];
-      const name = row.thread_id ? `${row.title} t3-thread://v1/${row.thread_id}` : row.title;
+      // A v1 link names no environment, so it stands for a thread on this machine.
+      const link =
+        row.host === HOST ? `t3-thread://v1/${row.thread_id}` : `t3-thread://v2/${row.environment_id}/${row.thread_id} on ${row.host}`;
+      const name = row.thread_id ? `${row.title} ${link}` : row.title;
       const isLive = live.has(row.thread_id);
       const line = `${name}: ${signals.join("; ")}; ${isLive ? "live now" : `active ${ago(row.idle_seconds)} ago`}`;
       return { idle: isLive ? -1 : row.idle_seconds, line };
@@ -630,7 +681,7 @@ const ask = async (socket: string, query: Query): Promise<Answer> => {
   return { code, stdout, stderr };
 };
 
-// The tests import `work` and `owners`.
+// The tests import `select`, `work` and `owners`.
 if (import.meta.main) {
   const args = process.argv.slice(2);
   try {
