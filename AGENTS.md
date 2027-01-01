@@ -160,9 +160,9 @@ ansible-playbook site.yml --tags cli --ask-become-pass
 
 ## Agent telemetry
 
-- The `agent-telemetry` repo holds the programs and the skill. The `fleet` repo's `ansible/agent-telemetry.yml` installs them on each machine: units, binaries, `~/.config/agent-telemetry/`, `~/.agents/skills/agent-telemetry/`, `environment.d/60-agent-telemetry.conf`. Never add these to chezmoi: two tools would write one file.
-- Chezmoi holds the agents' side: OTLP export to `127.0.0.1:4318` in each agent's own config, `environment.d/30-t3code.conf`, opt-outs in `environment.d/25-telemetry-opt-outs.conf`, and the MCP server's registration.
-- MCP registration: Codex in `.chezmoitemplates/codex/shared.toml.tmpl`, Claude Code in `run_onchange_after_claude-mcp.sh.tmpl`, because `~/.claude.json` is Claude's own state.
+- The `agent-telemetry` repo holds the programs and the skill. The `fleet` repo's `ansible/agent-telemetry.yml` installs them on each machine: units, binaries, `~/.config/agent-telemetry/`, `~/.agents/skills/agent-telemetry/`, `environment.d/60-agent-telemetry.conf` (`T3CODE_OTLP_*` included). Never add these to chezmoi: two tools would write one file.
+- Chezmoi holds the agents' side: OTLP export to `127.0.0.1:4318` in each agent's own config, opt-outs in `environment.d/25-telemetry-opt-outs.conf`, and the MCP server's registration.
+- MCP registration: Codex in `.chezmoitemplates/codex/shared.toml.tmpl`, Claude Code in `run_onchange_after_claude-mcp.sh.tmpl`, because `~/.claude.json` is Claude's own state. Both register only where `~/.local/bin/agent-telemetry-mcp` exists.
 
 ## PR owner check
 
